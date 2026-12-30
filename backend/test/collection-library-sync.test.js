@@ -55,6 +55,8 @@ before(async () => {
   assert.equal(created.status, 201, JSON.stringify(created.body));
   serverId = created.body.data.id;
   await waitForTask(created.body.data.probeTaskId);
+  // createServer 会同时入队一次自动 library.sync；先等它结束，避免与后续手动同步撞 dedupeKey
+  if (created.body.data.syncTaskId) await waitForTask(created.body.data.syncTaskId);
 });
 
 after(async () => {
