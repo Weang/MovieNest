@@ -81,7 +81,25 @@ export function listMissing(query = {}) {
     page,
     pageSize,
     sort,
+    includeHidden: query.includeHidden === true || query.includeHidden === 'true' || query.includeHidden === '1',
   });
+}
+
+/** 在缺失媒体视图中隐藏 / 恢复显示某部剧（只影响展示，不改缺失集统计） */
+export function setMissingHidden(mediaItemId, hidden = true) {
+  const id = Number(mediaItemId);
+  if (!Number.isInteger(id) || id <= 0) throw Errors.validation('影视条目 ID 不合法');
+  const item = mediaRepo.getMediaItem(id);
+  if (!item) throw Errors.notFound('影视条目不存在');
+  if (item.type !== 'series') throw Errors.badRequest('电影没有缺失剧集的概念');
+
+  const db = getDb();
+  if (hidden) {
+    db.prepare('INSERT OR IGNORE INTO missing_hidden (media_item_id) VALUES (?)').run(id);
+  } else {
+    db.prepare('DELETE FROM missing_hidden WHERE media_item_id = ?').run(id);
+  }
+  return { id, hidden: Boolean(hidden) };
 }
 
 export function listMissingEpisodes(query = {}) {

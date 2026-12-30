@@ -1542,6 +1542,8 @@ export async function runIngest(ctx, {
               ingestAuto: true,
               ingestRunId: runId,
               tmdbId: String(tmdbId),
+              title: detail.title || null,
+              year: detail.year ?? null,
               mediaItemId: localSeries?.mediaItemId || null,
               kind: 'oneshot',
               targets,

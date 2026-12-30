@@ -1,6 +1,8 @@
 import * as repo from './resource.repository.js';
 import { getPansouAdapter } from '../../adapters/pansou/PansouAdapter.js';
-import { requireQuarkAdapter } from '../cloud/cloud.service.js';
+import { adapterForAccount, requireQuarkAdapter } from '../cloud/cloud.service.js';
+import * as cloudRepo from '../cloud/cloud.repository.js';
+import { getCloudProviderMeta } from '../../adapters/cloud/index.js';
 import { getSetting } from '../settings/settings.service.js';
 import { Errors } from '../../utils/errors.js';
 import { logger } from '../../utils/logger.js';
@@ -477,4 +479,97 @@ export async function checkValidity(id) {
     }
     return { supported: true, valid: null, message: error.message };
   }
+}
+
+/** 从分享链接或文本中识别网盘类型，与前端 detectCloudType 保持一致 */
+function detectCloudTypeFromUrl(url) {
+  const text = String(url || '').toLowerCase();
+  if (/pan\.quark\.cn|quark/.test(text)) return 'quark';
+  if (/drive\.uc\.cn|uc\.cn/.test(text)) return 'uc';
+  if (/115\.com|115cdn/.test(text)) return '115';
+  if (/123pan\.com|123684\.com/.test(text)) return '123';
+  if (/aliyundrive\.com|alipan\.com/.test(text)) return 'aliyun';
+  if (/caiyun\.139\.com/.test(text)) return 'tianyi';
+  return null;
+}
+
+/**
+ * 清洗分享标题 / 文件夹名，得到适合 TMDB 搜索的影视关键词。
+ * 只去掉明确的视频技术标签与季集标记，保留片名与年份；清洗后为空则回退原文。
+ */
+export function cleanShareKeyword(title) {
+  const cleaned = String(title || '')
+    .replace(/\.(?:mkv|mp4|avi|mov|wmv|ts|m2ts|rmvb|webm|flv|iso|ass|srt|zip|rar)$/i, '')
+    .replace(/(?:^|[^\da-z])(?:s\d{1,2}(?:e\d{1,4})?(?:\s*[-~]\s*e?\d{1,4})?|ep?\d{1,4})(?=$|[^\da-z])/gi, ' ')
+    .replace(/(?:第\s*\d{1,2}\s*季|season\s*\d{1,2}|全\s*\d{1,4}\s*集|更新至\s*第?\s*\d{1,4}\s*集)/gi, ' ')
+    .replace(/(?:2160p|1080p|720p|480p|4k|uhd|fhd|hdr10\+?|hdr|dolby\s*vision|杜比视界|杜比全景声|杜比|高帧率|h\.?265|x265|hevc|h\.?264|x264|av1|remux|blu-?ray|bdrip|web-?dl|web-?rip|hdtv|atmos|truehd|dts-?hd|dts|ac3|aac|60fps|120fps|10bit|中英双字|简中|繁中|中字|国配|国语|粤语)/gi, ' ')
+    .replace(/[\[\]【】()（）{}]/g, ' ')
+    .replace(/[_+.·,，\-–—|]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned || String(title || '').trim();
+}
+
+/**
+ * 解析手动粘贴的分享链接：读取分享标题 / 顶层文件夹名，生成 TMDB 搜索关键词，
+ * 并把该分享登记为资源记录，供「确认影视并转存」弹框与后续入库整理共用。
+ */
+export async function resolveDirectShare({ shareUrl, cloudType = null, accessCode = '' } = {}) {
+  const url = String(shareUrl || '').trim();
+  if (!url) throw Errors.validation('请粘贴网盘分享链接');
+  const shareId = shareIdFromUrl(url);
+  if (!shareId) throw Errors.validation('无法从链接识别分享 ID');
+
+  const provider = String(cloudType || detectCloudTypeFromUrl(url) || '').toLowerCase();
+  const meta = getCloudProviderMeta(provider);
+  if (!meta) throw Errors.validation('无法识别该链接的网盘类型，请确认链接是否正确');
+  if (!meta.capabilities.transfer) {
+    throw Errors.unsupported(`${meta.label} 暂不支持转存：接口尚未接入`);
+  }
+
+  const account = cloudRepo.getAccountByProvider(provider);
+  let adapter;
+  if (account) {
+    adapter = adapterForAccount(account.id, { provider });
+  } else if (provider === 'quark') {
+    adapter = requireQuarkAdapter();
+  } else {
+    throw Errors.validation(`请先添加${meta.label}账号后再解析分享链接`);
+  }
+  const passcode = String(accessCode || '').trim();
+  const resolved = await adapter.resolveShare({ shareId, passcode });
+  const topFiles = Array.isArray(resolved?.topFiles) ? resolved.topFiles : [];
+  const folderName = topFiles.find((file) => file?.name)?.name || null;
+  const rawTitle = String(resolved?.title || folderName || '').trim();
+  if (!rawTitle) {
+    throw Errors.validation('分享链接没有可识别的标题或文件夹名称，请手动搜索并选择影视');
+  }
+
+  const keyword = cleanShareKeyword(rawTitle);
+  const { id } = repo.upsertResource({
+    provider: 'manual',
+    title: rawTitle,
+    shareUrl: url,
+    accessCode: passcode,
+    cloudType: provider,
+    shareId,
+    fileCount: resolved?.fileCount ?? null,
+    keyword,
+    source: 'direct-share',
+  });
+  return {
+    resourceId: id,
+    shareUrl: url,
+    shareId,
+    cloudType: provider,
+    title: resolved?.title || null,
+    folderName,
+    keyword,
+    fileCount: resolved?.fileCount ?? null,
+    topFiles: topFiles.slice(0, 20).map((file) => ({
+      name: file.name,
+      isDir: Boolean(file.isDir),
+      size: file.size || null,
+    })),
+  };
 }

@@ -114,7 +114,15 @@
               </template>
               <!-- 已入库：播放 / 追更 / 补缺失集 -->
               <template v-else>
-                <el-button v-if="playUrl" type="primary" size="large" @click="play">
+                <el-button
+                  v-if="playUrl"
+                  tag="a"
+                  :href="playUrl"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  type="primary"
+                  size="large"
+                >
                   <el-icon><VideoPlay /></el-icon>
                   <span>播放</span>
                 </el-button>
@@ -576,7 +584,7 @@ import { api } from '../api/index.js';
 import { episodeCode, formatBytes, formatDateTime, seasonLabel, linkifyLog, isSeriesOngoing, seriesStatusLabel } from '../utils/format.js';
 import { getLastAccountId, rememberAccount } from '../utils/preference.js';
 import { readCachedTmdbDetail, readCachedTmdbSeason, readCachedTmdbTitle } from '../utils/detailCache.js';
-import { openInNewTab, openUrlInNewTab } from '../utils/discoverOpen.js';
+import { openInNewTab } from '../utils/discoverOpen.js';
 import { advancePending, taskIdsFromSyncResult } from '../utils/autoSync.js';
 import { onServerEvent } from '../stores/app.js';
 
@@ -947,14 +955,6 @@ async function loadIngestOptions() {
   } catch (error) {
     ElMessage.error(error.message);
   }
-}
-
-function play() {
-  if (!playUrl.value) {
-    ElMessage.info('该条目所在媒体服务器未配置外网播放地址');
-    return;
-  }
-  openUrlInNewTab(playUrl.value);
 }
 
 async function loadReservations() {

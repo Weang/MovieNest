@@ -57,6 +57,21 @@
         <el-table-column label="状态" width="100">
           <template #default="{ row }"><TaskStatusTag :status="row.status" /></template>
         </el-table-column>
+        <el-table-column label="资源" width="116">
+          <template #default="{ row }">
+            <el-tooltip
+              v-if="resourceInfo(row)?.found === false && resourceInfo(row).reason"
+              :content="resourceInfo(row).reason"
+              placement="top"
+            >
+              <span class="ph-chip warn resource-chip">未找到资源</span>
+            </el-tooltip>
+            <span v-else-if="resourceInfo(row)" class="ph-chip resource-chip" :class="resourceInfo(row).tone">
+              {{ resourceInfo(row).label }}
+            </span>
+            <span v-else class="ph-muted">—</span>
+          </template>
+        </el-table-column>
         <el-table-column label="进度" width="170">
           <template #default="{ row }">
             <el-progress
@@ -115,6 +130,9 @@
       <template v-if="activeTask">
         <div class="ph-row wrap" style="gap: 8px">
           <TaskStatusTag :status="activeTask.status" />
+          <span v-if="resourceInfo(activeTask)" class="ph-chip resource-chip" :class="resourceInfo(activeTask).tone">
+            {{ resourceInfo(activeTask).label }}
+          </span>
         </div>
 
         <div style="margin: 16px 0 6px">
@@ -126,7 +144,9 @@
         <div class="ph-muted" style="font-size: 14.5px">{{ activeTask.currentStep || '—' }}</div>
 
         <div v-if="activeTask.error" class="error-box">{{ activeTask.error }}</div>
-        <div v-if="activeTask.result?.message" class="result-box">{{ activeTask.result.message }}</div>
+        <div v-if="activeTask.result?.message || activeTask.result?.reason" class="result-box">
+          {{ activeTask.result?.message || activeTask.result?.reason }}
+        </div>
         <TransferDetailTable :details="activeTask.result?.organizeDetails || []" />
 
         <div class="ph-divider" />
@@ -230,6 +250,17 @@ function syncQuery() {
   }
 }
 
+/** 「添加入库」的资源状态标签：已找到 / 未找到 / 搜寻中；其它任务不展示 */
+function resourceInfo(task) {
+  if (!task || task.type !== 'ingest.run') return null;
+  if (task.resourceFound === true) return { label: '已找到资源', tone: 'success', found: true, reason: '' };
+  if (task.resourceFound === false) {
+    return { label: '未找到资源', tone: 'warn', found: false, reason: task.resourceReason || '' };
+  }
+  if (task.isActive) return { label: '搜寻中', tone: 'accent', found: null, reason: '' };
+  return null;
+}
+
 /** 只比较表格真正展示的字段，数据无变化时不替换数组，避免无意义的整表重渲染 */
 function tasksDigest(list) {
   return JSON.stringify(
@@ -240,6 +271,8 @@ function tasksDigest(list) {
       task.status,
       task.progress,
       task.currentStep,
+      task.resourceFound,
+      task.resourceReason,
       task.createdAt,
       task.startedAt,
       task.finishedAt,
@@ -537,6 +570,9 @@ onBeforeUnmount(() => {
   color: var(--ph-text-3);
   line-height: 1.5;
   margin-top: 2px;
+}
+.resource-chip {
+  cursor: default;
 }
 .filter-row {
   display: flex;

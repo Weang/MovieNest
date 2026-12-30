@@ -192,6 +192,25 @@ async function syncItemMetadata(db, adapter, item, ctx) {
 }
 
 /**
+ * 为单条已有 tmdb_id 的占位条目补齐 TMDB 元数据与季/集。
+ * 供「添加入库后媒体库尚未同步出新剧，但需要先按 TMDB 已播集补缺」使用；
+ * 占位条目没有 media_item_source，因此不会出现在影视库/缺失统计中。
+ */
+export async function syncTmdbMetadataForItem(mediaItemId, ctx) {
+  const { adapter } = requireTmdb();
+  const db = getDb();
+  const item = db
+    .prepare(
+      `SELECT id, type, title, original_title, year, tmdb_id, imdb_id, overview, poster_url,
+              tmdb_last_synced_at, metadata_state
+       FROM media_item WHERE id = ?`,
+    )
+    .get(Number(mediaItemId));
+  if (!item || item.type !== 'series' || !item.tmdb_id) return null;
+  return syncItemMetadata(db, adapter, item, ctx);
+}
+
+/**
  * 同步季与集（TMDB 为「完整剧集」来源）
  * 已完整入库且完结的季不再重复请求，避免每次扫描都打满 TMDB。
  */

@@ -4,6 +4,7 @@ import {
   getMissingOverview,
   listMissing,
   listMissingEpisodes,
+  setMissingHidden,
 } from './missing.service.js';
 import { getTmdbSettings } from '../settings/settings.service.js';
 import { taskQueue } from '../task/task.queue.js';
@@ -40,6 +41,10 @@ router.post('/scan', (req, res) => {
 
 router.get('/media/:id', (req, res) => {
   ok(res, getMediaMissing(req.params.id));
+});
+
+router.post('/:id/hidden', (req, res) => {
+  ok(res, setMissingHidden(req.params.id, req.body?.hidden !== false));
 });
 
 export default router;

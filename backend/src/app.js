@@ -17,7 +17,7 @@ code{background:#0f1115;padding:2px 6px;border-radius:4px;color:#8ab4ff}h1{font-
 <p>开发模式请单独运行 <code>npm --prefix frontend run dev</code> 并通过 Vite 访问；生产模式请先执行 <code>npm --prefix frontend run build</code>，或直接使用 Docker 镜像。</p>
 <p>API 健康检查：<code>/api/health</code></p></div></body></html>`;
 
-export function createApp() {
+export function createApp({ publicDir = config.publicDir } = {}) {
   const app = express();
   app.set('trust proxy', true);
   app.disable('x-powered-by');
@@ -55,43 +55,44 @@ export function createApp() {
     });
   });
 
-  const indexPath = path.join(config.publicDir, 'index.html');
-  if (fs.existsSync(indexPath)) {
-    app.use(
-      express.static(config.publicDir, {
-        index: 'index.html',
-        maxAge: '7d',
-        setHeaders(res, filePath) {
-          if (filePath.endsWith('index.html')) {
-            res.setHeader('Cache-Control', 'no-cache');
-            return;
-          }
-          // 站点图标不要长期强缓存，避免品牌图标更新后浏览器仍显示旧图标
-          if (/(?:^|[\\/])(?:favicon(?:-\d+)?\.(?:svg|ico|png)|apple-touch-icon\.png)$/i.test(filePath)) {
-            res.setHeader('Cache-Control', 'no-cache, must-revalidate');
-          }
-        },
-      }),
-    );
-    app.use((req, res, next) => {
-      if (req.method !== 'GET' && req.method !== 'HEAD') {
-        next();
+  // 运行时检测 dist：开发容器里后端与 vite build/watch 并行启动，dist 可能在后端启动后才生成；
+  // 若只在 createApp 时判断一次，会一直停在「前端资源未构建」页面直到重启后端。
+  const indexPath = path.join(publicDir, 'index.html');
+  app.use(
+    express.static(publicDir, {
+      index: 'index.html',
+      maxAge: '7d',
+      setHeaders(res, filePath) {
+        if (filePath.endsWith('index.html')) {
+          res.setHeader('Cache-Control', 'no-cache');
+          return;
+        }
+        // 站点图标不要长期强缓存，避免品牌图标更新后浏览器仍显示旧图标
+        if (/(?:^|[\\/])(?:favicon(?:-\d+)?\.(?:svg|ico|png)|apple-touch-icon\.png)$/i.test(filePath)) {
+          res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+        }
+      },
+    }),
+  );
+  app.use((req, res, next) => {
+    if (!fs.existsSync(indexPath)) {
+      if (req.method === 'GET' && req.path === '/') {
+        res.status(503).type('html').send(FALLBACK_HTML);
         return;
       }
-      res.setHeader('Cache-Control', 'no-cache');
-      res.sendFile(indexPath);
-    });
-  } else {
-    app.get('/', (req, res) => {
-      res.status(503).type('html').send(FALLBACK_HTML);
-    });
-    app.use((req, res) => {
       res.status(404).json({
         ok: false,
         error: { code: 'NOT_FOUND', message: '前端资源未构建，且该路径不是 API 接口' },
       });
-    });
-  }
+      return;
+    }
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      next();
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-cache');
+    res.sendFile(indexPath);
+  });
 
   app.use(errorHandler);
   return app;

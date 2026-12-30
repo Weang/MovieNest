@@ -33,6 +33,11 @@
           <el-option label="按标题" value="title" />
           <el-option v-if="tab === 'series'" label="完整度最低优先" value="completeness" />
         </el-select>
+        <el-checkbox
+          v-if="tab === 'series'"
+          v-model="filters.includeHidden"
+          @change="onIncludeHiddenChange"
+        >显示已隐藏</el-checkbox>
       </div>
     </div>
 
@@ -64,8 +69,13 @@
           <div class="ph-card-body">
             <div v-if="loading" class="ph-muted" style="padding: 12px 0">加载中…</div>
             <div v-else-if="items.length" class="poster-grid">
-              <div v-for="item in items" :key="item.id" class="missing-poster-card" @click="openMediaDetail(item.id)">
-                <MediaPoster :item="posterOf(item)" />
+              <div v-for="item in items" :key="item.id" class="missing-poster-card">
+                <MediaPoster :item="posterOf(item)" :tag="item.hidden ? '已隐藏' : ''" @click="openMediaDetail(item.id)">
+                  <template #actions>
+                    <el-button v-if="item.hidden" size="small" @click="setHidden(item, false)">取消隐藏</el-button>
+                    <el-button v-else size="small" type="danger" plain @click="setHidden(item, true)">隐藏</el-button>
+                  </template>
+                </MediaPoster>
               </div>
             </div>
             <EmptyState
@@ -257,7 +267,7 @@ const overview = reactive({
 const items = ref([]);
 const total = ref(0);
 const scannedOnce = ref(false);
-const filters = reactive({ q: '', sort: 'missing', page: 1, pageSize: 20 });
+const filters = reactive({ q: '', sort: 'missing', page: 1, pageSize: 20, includeHidden: false });
 const drawerVisible = ref(false);
 const activeItem = ref(null);
 const detail = ref(null);
@@ -417,7 +427,13 @@ async function load({ append = false, silent = false } = {}) {
       : filters.pageSize;
     const [ov, list] = await Promise.all([
       append ? Promise.resolve(overview) : api.missing.overview(),
-      api.missing.list({ q: filters.q || undefined, sort: filters.sort, page, pageSize }),
+      api.missing.list({
+        q: filters.q || undefined,
+        sort: filters.sort,
+        page,
+        pageSize,
+        includeHidden: filters.includeHidden ? 'true' : undefined,
+      }),
     ]);
     if (!append) Object.assign(overview, ov);
     if (append) {
@@ -458,6 +474,27 @@ function applyFilter() {
     loadCollections();
   } else {
     load();
+  }
+}
+
+function onIncludeHiddenChange() {
+  filters.page = 1;
+  load();
+}
+
+async function setHidden(item, hidden) {
+  try {
+    await api.missing.setHidden(item.id, hidden);
+    if (!filters.includeHidden && hidden) {
+      setItemsIfChanged(items.value.filter((it) => it.id !== item.id));
+      total.value = Math.max(0, total.value - 1);
+      ElMessage.success('已隐藏，可在右上角勾选「显示已隐藏」查看');
+      return;
+    }
+    setItemsIfChanged(items.value.map((it) => (it.id === item.id ? { ...it, hidden } : it)));
+    ElMessage.success(hidden ? '已隐藏' : '已取消隐藏');
+  } catch (error) {
+    ElMessage.error(error.message);
   }
 }
 

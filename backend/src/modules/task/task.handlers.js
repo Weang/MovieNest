@@ -13,6 +13,7 @@ import {
   runFollowRule,
   runSupplement,
   runSupplementOneshot,
+  resumeAwaitingIngestSupplements,
 } from '../follow/follow.service.js';
 import {
   refreshAllCollections,
@@ -43,6 +44,14 @@ export function registerTaskHandlers(queue = taskQueue) {
     // 只列出缺失剧集与待追更剧集（不自动建规则、不自动搜索/转存），不再另起 metadata.scan 任务。
     const summary = await runLibrarySync(withProgressRange(ctx, 2, 70));
     const result = { ...summary };
+
+    // 媒体库同步完成后唤醒仍在等待新剧出现的入库自动补缺（兜底链路，不依赖 TMDB 配置）
+    try {
+      const waiting = await resumeAwaitingIngestSupplements(ctx);
+      result.awaitingSupplementsResumed = waiting.resumed;
+    } catch (error) {
+      ctx.log('warn', `重排等待中的入库自动补缺失败：${error.message}`);
+    }
 
     if (!getTmdbSettings().apiKey) {
       ctx.log('warn', '尚未配置 TMDB API Key，已跳过元数据刷新与缺失检测；请到「系统设置 → 元数据（TMDB）」配置');

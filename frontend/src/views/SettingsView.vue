@@ -243,7 +243,7 @@ const GROUP_META = {
   webhook: {
     label: 'Webhook 通知',
     icon: Bell,
-    description: '入库整理成功（有文件移动）后自动向指定地址发送 POST 通知，可对接 LitePan 自动刷新 STRM，或飞书、钉钉、企业微信机器人、n8n 等自动化流程。「测试入库通知」会发送 ingest.completed 示例事件，可能触发下游联动。',
+    description: '入库整理或补缺/追更转存成功（有文件移动到网盘正式目录）后自动向指定地址发送 POST 通知，可对接 LitePan 自动刷新 STRM，或飞书、钉钉、企业微信机器人、n8n 等自动化流程。「测试入库通知」会发送 ingest.completed 示例事件，可能触发下游联动。',
   },
 };
 

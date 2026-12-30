@@ -458,18 +458,40 @@ export function listRuns({ mediaItemId = null, ruleId = null, page = 1, pageSize
 }
 
 /**
- * 某资源是否已在这部剧的成功补集中使用过。
- * status 只认 completed 且 after_missing 有值，避免把「转存了但没确认」当成已处理。
+ * 某资源是否已在这部剧的补集中不可用（成功用过，或确认失效/无视频/整理失败）。
+ * 成功记录只认 completed 且 after_missing 有值，避免把「转存了但没确认」当成已处理；
+ * follow_resource_failure 记录明确失效的资源（含 skipped/failed 的 run），防止重复命中。
  */
 export function resourceAlreadyUsed(mediaItemId, resourceId) {
   if (!resourceId) return false;
-  const rows = getDb()
+  const db = getDb();
+  const rows = db
     .prepare(
       `SELECT selected_resources FROM follow_run
        WHERE media_item_id = ? AND status = 'completed' AND after_missing IS NOT NULL`,
     )
     .all(Number(mediaItemId));
-  return rows.some((row) => parseJson(row.selected_resources, []).some((item) => Number(item.resourceId) === Number(resourceId)));
+  if (rows.some((row) => parseJson(row.selected_resources, []).some((item) => Number(item.resourceId) === Number(resourceId)))) {
+    return true;
+  }
+  return Boolean(
+    db
+      .prepare('SELECT 1 FROM follow_resource_failure WHERE media_item_id = ? AND resource_id = ?')
+      .get(Number(mediaItemId), Number(resourceId)),
+  );
+}
+
+/** 记录某部剧下确认失效或转存后没有视频文件的资源，后续选优排除 */
+export function markResourceFailure(mediaItemId, resourceId, reason = null) {
+  if (!mediaItemId || !resourceId) return;
+  getDb()
+    .prepare(
+      `INSERT INTO follow_resource_failure (media_item_id, resource_id, reason)
+       VALUES (?, ?, ?)
+       ON CONFLICT(media_item_id, resource_id) DO UPDATE
+         SET reason = excluded.reason, created_at = excluded.created_at`,
+    )
+    .run(Number(mediaItemId), Number(resourceId), reason ? String(reason).slice(0, 500) : null);
 }
 
 /** 这部剧是否已有尚未完成的补集运行，避免重复转存。 */

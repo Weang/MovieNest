@@ -5,27 +5,15 @@ export function feedItemKey(item) {
 
 /**
  * 在新标签页打开链接。
- * 优先同步调用 window.open（必须在 click 回调里同步执行，Safari 才认作用户手势）；
- * 不能带 noopener 参数——否则 window.open 恒返回 null，无法判断是否被拦截，打开后再手动断开 opener。
- * window.open 被拦截（返回 null）时退回临时 <a target="_blank"> 点击；
- * 链接节点不能立刻移除，否则 Safari 会取消这次新标签页导航。
- * 返回是否已通过 window.open 成功打开。
+ * 统一走原生 <a target="_blank"> 导航，不再依赖 window.open：
+ * - Safari 会把被判定为弹窗的 window.open 按浏览会话记住，刷新页面不会解除，
+ *   只有重启浏览器才清空，表现为「点了没反应，刷新也不行，重启 Safari 才好」；
+ *   原生 <a> 属于浏览器链接导航，不进入该状态。
+ * - 必须在 click 回调里同步触发，Safari 才认作用户手势；
+ *   链接节点不能立刻移除，否则 Safari 会取消这次新标签页导航。
  */
 export function openUrlInNewTab(url) {
   if (!url) return false;
-  try {
-    const win = window.open(url, '_blank');
-    if (win) {
-      try {
-        win.opener = null;
-      } catch {
-        // 跨域或已被浏览器隔离时忽略
-      }
-      return true;
-    }
-  } catch {
-    // window.open 被浏览器禁用时继续走链接兜底
-  }
   const anchor = document.createElement('a');
   anchor.href = url;
   anchor.target = '_blank';
@@ -36,7 +24,7 @@ export function openUrlInNewTab(url) {
   document.body.appendChild(anchor);
   anchor.click();
   setTimeout(() => anchor.remove(), 1000);
-  return false;
+  return true;
 }
 
 /**

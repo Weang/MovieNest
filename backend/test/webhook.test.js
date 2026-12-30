@@ -341,3 +341,123 @@ test('勾选下载的添加入库：不通知媒体库刷新，也不发送 Webh
   assert.deepEqual(task.result?.scanTaskIds || [], [], '勾选下载时不应通知媒体库扫描');
   assert.equal(received.length, 0, '勾选下载时不应发送入库 Webhook');
 });
+
+let supplementSeq = 0;
+/** 造一部有媒体库来源、已播出到 E5 但只有 E1 的剧，并配好 PanSou + 夸克分享 */
+async function setupSupplementWebhookEnv({ title, shareId, cookie }) {
+  supplementSeq += 1;
+  const { createMockPansou } = await import('./mock-pansou.js');
+  const { createMockQuark } = await import('./mock-quark.js');
+  const { getDb } = await import('../src/database/client.js');
+  const db = getDb();
+  const serverId = Number(
+    db.prepare("INSERT INTO library_server (name, type, base_url, api_key, status) VALUES (?, 'emby', 'http://127.0.0.1:9', 'x', 'unknown')")
+      .run(`webhook-supp-${supplementSeq}`).lastInsertRowid,
+  );
+  const itemId = Number(
+    db.prepare(
+      `INSERT INTO media_item (type, title, original_title, year, match_key, metadata_state, tmdb_id)
+       VALUES ('series', ?, ?, 2024, ?, 'matched', ?)`,
+    ).run(title, title, `series|webhook|${supplementSeq}`, `tmdb-webhook-${supplementSeq}`).lastInsertRowid,
+  );
+  db.prepare("INSERT INTO media_item_source (media_item_id, server_id, external_id, item_type) VALUES (?, ?, ?, 'series')")
+    .run(itemId, serverId, `ext-webhook-${supplementSeq}`);
+  const seasonId = Number(
+    db.prepare("INSERT INTO season (media_item_id, season_number, title, source, expected_episode_count) VALUES (?, 1, '第 1 季', 'tmdb', 5)")
+      .run(itemId).lastInsertRowid,
+  );
+  for (let n = 1; n <= 5; n += 1) {
+    const epId = Number(
+      db.prepare("INSERT INTO episode (media_item_id, season_id, season_number, episode_number, title, air_date, source, aired) VALUES (?, ?, 1, ?, ?, '2026-11-01', 'tmdb', 1)")
+        .run(itemId, seasonId, n, `第 ${n} 集`).lastInsertRowid,
+    );
+    if (n === 1) {
+      db.prepare(
+        `INSERT INTO media_file (server_id, media_item_id, episode_id, file_type, season_number, episode_number, external_item_id, path)
+         VALUES (?, ?, ?, 'episode', 1, ?, ?, ?)`,
+      ).run(serverId, itemId, epId, n, `file-webhook-${supplementSeq}-${n}`, `/tv/${title}/S01E${n}.mp4`);
+    }
+  }
+  const children = [2, 3, 4, 5].map((n) => ({ name: `S01E0${n}.mp4`, size: 800 * 1024 * 1024 }));
+  const quark = await createMockQuark({
+    cookie,
+    share: {
+      shareId,
+      passcode: '',
+      title: `${title} 第一季`,
+      items: [{ name: `${title} S01`, isDir: true, children }],
+    },
+  });
+  const pansou = await createMockPansou({
+    fixtures: {
+      [title]: [
+        {
+          title: `${title} S01E02-E05 1080p H265`,
+          content: '',
+          datetime: '2026-12-11T00:00:00Z',
+          links: [{ type: 'quark', url: `https://pan.quark.cn/s/${shareId}`, password: '' }],
+        },
+      ],
+    },
+  });
+  mockServers.push(quark, pansou);
+  await h.api('/api/settings', {
+    method: 'PUT',
+    body: {
+      values: {
+        'pansou.baseUrl': pansou.url,
+        'quark.cookie': quark.cookie,
+        'quark.driveEndpoint': quark.endpoints.drive,
+        'quark.shareEndpoint': quark.endpoints.share,
+        'quark.accountEndpoint': quark.endpoints.account,
+        'quark.targetPath': '/MovieNest',
+        'ingest.notifyScan': false,
+        'webhook.enabled': true,
+        'webhook.url': receiverUrl,
+        'webhook.headers': '',
+      },
+    },
+  });
+  await h.api('/api/cloud/accounts/sync', { method: 'POST', body: {} });
+  return itemId;
+}
+
+test('补缺成功（follow.supplement.oneshot）发送 ingest.completed 刷新 Webhook', async () => {
+  const id = await setupSupplementWebhookEnv({
+    title: '补缺通知剧', shareId: 'supphook1', cookie: 'webhook-supp-cookie',
+  });
+  received = [];
+  const created = await h.api('/api/follow/supplement-oneshot', {
+    method: 'POST', body: { mediaItemId: id },
+  });
+  assert.equal(created.status, 202, JSON.stringify(created.body));
+  const task = await h.waitForTask(created.body.data.task.id, { timeout: 40000 });
+  assert.equal(task.status, 'completed', task.error);
+  assert.equal(received.length, 1, '补缺整理成功应发送一次刷新 Webhook');
+  assert.equal(received[0].body.event, 'ingest.completed');
+  assert.equal(received[0].body.data.type, 'series');
+  assert.equal(received[0].body.data.title, '补缺通知剧');
+  assert.equal(received[0].body.data.kind, 'oneshot');
+  assert.ok(received[0].body.data.movedFiles >= 1);
+});
+
+test('追更成功（follow.run）发送 ingest.completed 刷新 Webhook', async () => {
+  const id = await setupSupplementWebhookEnv({
+    title: '追更通知剧', shareId: 'followhook1', cookie: 'webhook-supp-cookie',
+  });
+  const ruleRes = await h.api('/api/follow/rules', {
+    method: 'POST', body: { mediaItemId: id, enabled: true, autoScan: false },
+  });
+  assert.equal(ruleRes.status, 201, JSON.stringify(ruleRes.body));
+  received = [];
+  const created = await h.api(`/api/follow/rules/${ruleRes.body.data.id}/run`, {
+    method: 'POST', body: { force: true },
+  });
+  assert.equal(created.status, 202, JSON.stringify(created.body));
+  const task = await h.waitForTask(created.body.data.task.id, { timeout: 40000 });
+  assert.equal(task.status, 'completed', task.error);
+  assert.equal(received.length, 1, '追更整理成功应发送一次刷新 Webhook');
+  assert.equal(received[0].body.event, 'ingest.completed');
+  assert.equal(received[0].body.data.kind, 'follow');
+  assert.ok(received[0].body.data.movedFiles >= 1);
+});

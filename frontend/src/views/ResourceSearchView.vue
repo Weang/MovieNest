@@ -79,8 +79,18 @@
             <div v-if="item.publishedAt" class="resource-date ph-muted">发布于 {{ formatDateTime(item.publishedAt) }}</div>
           </div>
           <div class="resource-actions">
-            <el-button size="small" @click="openShareLink(item)">
+            <el-button
+              tag="a"
+              :href="item.shareUrl || undefined"
+              :target="item.shareUrl ? '_blank' : undefined"
+              rel="noopener noreferrer"
+              size="small"
+              @click="onShareClick(item)"
+            >
               <el-icon><Link /></el-icon><span>跳转网盘</span>
+            </el-button>
+            <el-button v-if="item.shareUrl" size="small" @click="copyShareLink(item)">
+              <el-icon><DocumentCopy /></el-icon><span>复制链接</span>
             </el-button>
             <template v-if="!isInvalid(item)">
               <el-button size="small" :loading="previewLoading[item.id]" @click="togglePreview(item)">
@@ -125,7 +135,7 @@
     <!-- 分享链接直接转存弹窗 -->
     <el-dialog v-model="directDialog" title="分享链接直接转存" width="min(560px, 94vw)" append-to-body>
       <div class="direct-hint ph-muted">
-        粘贴网盘分享链接，自动识别网盘类型并转存到已配置的目标目录。
+        粘贴网盘分享链接，先读取分享标题或文件夹名称搜索 TMDB，再确认目标影视与转存账号。
       </div>
       <div class="direct-field">
         <div class="direct-label">分享链接</div>
@@ -148,11 +158,11 @@
           <span class="direct-warn"> · 未添加{{ detectedCloudLabel }}</span>
           <el-button link type="primary" size="small" @click="goAddCloud">去添加网盘</el-button>
         </template>
-        <span v-else class="direct-ok"> · 已配置账号，可直接转存</span>
+        <span v-else class="direct-ok"> · 已配置账号，可继续确认影视</span>
       </div>
       <template #footer>
         <el-button @click="directDialog = false">取消</el-button>
-        <el-button type="primary" :loading="directTransferring" @click="doDirectTransfer">直接转存</el-button>
+        <el-button type="primary" :loading="directTransferring" @click="doDirectTransfer">解析并确认影视</el-button>
       </template>
     </el-dialog>
 
@@ -161,7 +171,12 @@
       <div class="transfer-media-section">
         <div class="section-label">目标影视</div>
         <div class="transfer-hint ph-muted">
-          已用搜索标题“{{ transferSearchKeyword }}”查询 TMDB，确认后按该影视执行转存与入库整理。
+          <template v-if="transferShareSource">
+            来自分享“{{ transferShareSource }}”，已用“{{ transferSearchKeyword }}”查询 TMDB，确认后按该影视执行转存与入库整理。
+          </template>
+          <template v-else>
+            已用搜索标题“{{ transferSearchKeyword }}”查询 TMDB，确认后按该影视执行转存与入库整理。
+          </template>
         </div>
 
         <div v-if="mediaInitialLoading" class="media-loading ph-muted">
@@ -294,12 +309,11 @@
 import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { ElMessage } from 'element-plus';
-import { Check, Film, Link, Loading, Search, Warning } from '@element-plus/icons-vue';
+import { Check, DocumentCopy, Film, Link, Loading, Search, Warning } from '@element-plus/icons-vue';
 import PageHeader from '../components/PageHeader.vue';
 import EmptyState from '../components/EmptyState.vue';
 import { api } from '../api/index.js';
 import { formatBytes, formatDateTime } from '../utils/format.js';
-import { openUrlInNewTab } from '../utils/discoverOpen.js';
 
 const router = useRouter();
 const route = useRoute();
@@ -383,22 +397,45 @@ async function doDirectTransfer() {
   }
   directTransferring.value = true;
   try {
-    const result = await api.transfers.create({
-      items: [{ shareUrl: url, cloudType, accessCode: shareCode.value.trim() }],
+    const resolved = await api.resources.resolveShare({
+      shareUrl: url,
+      cloudType,
+      accessCode: shareCode.value.trim(),
     });
-    if (result.transfers?.length) {
-      ElMessage.success('已创建转存任务，可在任务中心查看进度');
-      shareLink.value = '';
-      shareCode.value = '';
-      directDialog.value = false;
-    } else {
-      ElMessage.error(result.rejected?.[0]?.reason || '转存失败');
-    }
+    directDialog.value = false;
+    shareLink.value = '';
+    shareCode.value = '';
+    openShareTransferDialog(resolved);
   } catch (error) {
-    ElMessage.error(error.message);
+    ElMessage.error(error.message || '解析分享链接失败');
   } finally {
     directTransferring.value = false;
   }
+}
+
+/** 直接分享链接解析完成后，复用「确认影视并转存」弹框：自动按分享名搜 TMDB，可搜索/更换影视与账号 */
+function openShareTransferDialog(resolved) {
+  const shareName = resolved.title || resolved.folderName || '';
+  transferTarget.value = {
+    id: resolved.resourceId,
+    cloudType: resolved.cloudType,
+    shareUrl: resolved.shareUrl || null,
+    title: shareName,
+  };
+  transferShareSource.value = shareName;
+  selectedTransferAccountId.value = transferTargetAccounts.value[0]?.id || null;
+  transferDialog.value = true;
+
+  const keyword = resolved.keyword || shareName;
+  transferSearchKeyword.value = keyword;
+  transferMedia.value = null;
+  mediaCandidates.value = [];
+  mediaQuery.value = keyword;
+  mediaSearchType.value = '';
+  mediaSearchOpen.value = false;
+  mediaError.value = '';
+  mediaInitialLoading.value = true;
+  loadTransferMedia(keyword, '', { initial: true });
 }
 
 onMounted(loadCloudData);
@@ -433,6 +470,7 @@ const transferTarget = ref(null);
 const selectedTransferAccountId = ref(null);
 const lastSearchKeyword = ref('');
 const transferSearchKeyword = ref('');
+const transferShareSource = ref('');
 const transferMedia = ref(null);
 const mediaCandidates = ref([]);
 const mediaQuery = ref('');
@@ -561,6 +599,7 @@ function openTransferDialog(item) {
   transferDialog.value = true;
 
   const query = lastSearchKeyword.value || keyword.value.trim();
+  transferShareSource.value = '';
   transferSearchKeyword.value = query;
   transferMedia.value = null;
   mediaCandidates.value = [];
@@ -656,13 +695,36 @@ const cloudTabs = computed(() => {
 function isInvalid(item) {
   return validity[item.id]?.valid === false;
 }
-/** 跳转打开网盘分享链接（新标签页） */
-function openShareLink(item) {
-  if (!item.shareUrl) {
+/** 原生 <a target="_blank"> 跳转；无分享链接时明确提示，不静默无反应 */
+function onShareClick(item) {
+  if (!item.shareUrl) ElMessage.warning('该资源没有分享链接');
+}
+
+/** 复制分享链接：浏览器禁用弹窗或内置浏览器拦跳转时仍可手动打开 */
+async function copyShareLink(item) {
+  const url = item.shareUrl;
+  if (!url) {
     ElMessage.warning('该资源没有分享链接');
     return;
   }
-  openUrlInNewTab(item.shareUrl);
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(url);
+    } else {
+      const input = document.createElement('textarea');
+      input.value = url;
+      input.style.position = 'fixed';
+      input.style.left = '-9999px';
+      document.body.appendChild(input);
+      input.select();
+      const ok = document.execCommand('copy');
+      input.remove();
+      if (!ok) throw new Error('copy failed');
+    }
+    ElMessage.success('分享链接已复制');
+  } catch {
+    ElMessage.warning(`复制失败，请手动复制链接：${url}`);
+  }
 }
 /** 不支持有效性检测的网盘（如非夸克）不再显示「未检测」标签 */
 function showValidity(item) {
@@ -898,7 +960,7 @@ async function togglePreview(item) {
 .res-tag.invalid { background: #dc2626; color: #fff; }
 .res-tag.checking, .res-tag.unknown { background: var(--ph-panel-3); color: var(--ph-text-3); }
 .resource-date { font-size: 13.5px; margin-top: 6px; }
-.resource-actions { display: flex; gap: 8px; margin-top: 10px; }
+.resource-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
 
 .preview-panel { margin-top: 10px; padding: 10px 12px; background: var(--ph-panel-2); border-radius: 7px; font-size: 14px; }
 .preview-head { margin-bottom: 6px; }

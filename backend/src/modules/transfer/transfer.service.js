@@ -499,11 +499,14 @@ export async function runTransferTask(ctx, { transferIds = [], segments = [], ta
             stayInStaging: localDownload,
             targetRootOverride: localDownload ? TEMP_STAGING_PATH : null,
           });
-          if (analyzed?.skipped && analyzed.reason === 'unidentified' && transfer.mediaItemId) {
-            // 补缺/追更转存识别失败已在 analyze 内按失败转存处理并清理缓存，修正统计口径
+          const noOutput = !Number(analyzed?.moved || 0) && !(analyzed?.plan || []).length;
+          if (noOutput && analyzed?.reason && transfer.mediaItemId) {
+            // 绑定影视的补缺/追更转存整理出 0 个视频（如分享只剩占位 zip、季集识别不出）：
+            // analyze 内已按失败转存处理并清理缓存，这里同步修正统计口径，
+            // 让补缺侧走失败分支换候选重试，而不是把空转报成「补缺完成」。
             summary.completed = Math.max(0, summary.completed - 1);
             summary.failed = (summary.failed || 0) + 1;
-            ctx.log('warn', '识别失败：按失败转存处理', { transferId, reason: analyzed.reason });
+            ctx.log('warn', '识别整理未产出视频：按失败转存处理', { transferId, reason: analyzed.reason });
           } else {
             summary.organized = (summary.organized || 0) + (analyzed.moved || 0);
             // 记录实际整理成功的季集集合：补缺只应把真正转存到的集标为「待媒体库刷新」，

@@ -64,7 +64,7 @@ export function upsertResource(payload) {
          resolution = COALESCE(@resolution, resolution),
          season_range = COALESCE(@seasonRange, season_range),
          episode_range = COALESCE(@episodeRange, episode_range),
-         raw = @raw,
+         raw = COALESCE(@raw, raw),
          share_id = COALESCE(@shareId, share_id),
          quality_tags = COALESCE(@qualityTags, quality_tags),
          parsed = COALESCE(@parsed, parsed),

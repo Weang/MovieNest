@@ -949,13 +949,16 @@ export function listSeriesIds() {
 }
 
 /** 缺失剧集汇总：按剧集聚合 */
-export function missingSummary({ q = null, page = 1, pageSize = 24, sort = 'missing' } = {}) {
+export function missingSummary({ q = null, page = 1, pageSize = 24, sort = 'missing', includeHidden = false } = {}) {
   const db = getDb();
   const where = [
     "mi.type = 'series'",
     'mi.missing_episode_count > 0',
     "EXISTS (SELECT 1 FROM media_item_source s WHERE s.media_item_id = mi.id AND s.item_type IN ('movie', 'series'))",
   ];
+  if (!includeHidden) {
+    where.push('NOT EXISTS (SELECT 1 FROM missing_hidden h WHERE h.media_item_id = mi.id)');
+  }
   const params = {};
   if (q) {
     where.push("(mi.title LIKE @q OR IFNULL(mi.original_title, '') LIKE @q)");
@@ -980,6 +983,7 @@ export function missingSummary({ q = null, page = 1, pageSize = 24, sort = 'miss
               mi.aired_episode_count, mi.available_aired_episode_count, mi.missing_episode_count,
               mi.completeness, mi.tmdb_status, mi.in_production, mi.next_episode_air_date,
               mi.last_air_date, mi.overview, mi.genres,
+              EXISTS (SELECT 1 FROM missing_hidden h WHERE h.media_item_id = mi.id) AS hidden,
               (SELECT COUNT(DISTINCT e.season_number) FROM episode e
                  WHERE e.media_item_id = mi.id AND e.aired = 1${seasonFilter}
                    AND e.transfer_pending_at IS NULL
@@ -1003,6 +1007,7 @@ export function missingSummary({ q = null, page = 1, pageSize = 24, sort = 'miss
       year: row.year,
       posterUrl: row.poster_url,
       tmdbId: row.tmdb_id,
+      hidden: Boolean(row.hidden),
       overview: row.overview || null,
       genres: row.genres || [],
       seasonCount: row.season_count,
@@ -1055,15 +1060,18 @@ export function recentMissing(limit = 6) {
 }
 
 /** 缺失集明细：已播出但没有文件的集 */
-export function missingEpisodes({ mediaItemId = null, seasonNumber = null, q = null, page = 1, pageSize = 100, includePending = false } = {}) {
+export function missingEpisodes({ mediaItemId = null, seasonNumber = null, q = null, page = 1, pageSize = 100, includePending = false, allowUnregistered = false } = {}) {
   const db = getDb();
   const where = [
     "mi.type = 'series'",
     'e.aired = 1',
     'NOT EXISTS (SELECT 1 FROM media_file mf WHERE mf.episode_id = e.id)',
-    // 只列仍在库的剧集，避免已从服务器移除的孤立条目出现在缺失清单
-    "EXISTS (SELECT 1 FROM media_item_source s WHERE s.media_item_id = mi.id AND s.item_type IN ('movie', 'series'))",
   ];
+  // 只列仍在库的剧集，避免已从服务器移除的孤立条目出现在缺失清单。
+  // 仅补缺内部针对单部剧显式允许无来源的 TMDB 占位条目（媒体库尚未同步出新剧时使用）。
+  if (!allowUnregistered || !mediaItemId) {
+    where.push("EXISTS (SELECT 1 FROM media_item_source s WHERE s.media_item_id = mi.id AND s.item_type IN ('movie', 'series'))");
+  }
   // 默认不把「已转存待媒体库刷新」的集算作缺失；手动补缺可显式要求包含
   if (!includePending) where.push('e.transfer_pending_at IS NULL');
   const params = {};

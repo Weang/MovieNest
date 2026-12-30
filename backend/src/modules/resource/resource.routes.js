@@ -7,6 +7,7 @@ import {
   setFavorite,
   facets,
   checkValidity,
+  resolveDirectShare,
 } from './resource.service.js';
 import { findLocalByTmdbId, getCachedTmdbTitle, getTmdbTitle, resolveTargetPath, searchTmdbTitles } from './tmdbSearch.service.js';
 import { PansouAdapter } from '../../adapters/pansou/PansouAdapter.js';
@@ -115,6 +116,19 @@ router.post('/:id/favorite', (req, res) => {
 
 router.post('/:id/check', async (req, res) => {
   ok(res, await checkValidity(req.params.id));
+});
+
+/** 解析手动粘贴分享链接的标题/文件夹名，供「确认影视并转存」搜索影视使用 */
+router.post('/resolve-share', async (req, res) => {
+  const body = req.body || {};
+  ok(
+    res,
+    await resolveDirectShare({
+      shareUrl: body.shareUrl,
+      cloudType: body.cloudType || null,
+      accessCode: body.accessCode || '',
+    }),
+  );
 });
 
 /** 测试 PanSou 连通性（可传 baseUrl 覆盖当前设置） */

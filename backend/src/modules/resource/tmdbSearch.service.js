@@ -99,7 +99,7 @@ export function findLocalByTmdbId(tmdbId, type = null) {
                  AND NOT EXISTS (SELECT 1 FROM media_file mf WHERE mf.episode_id = e.id)) AS pending_episode_count
        FROM media_item mi
        WHERE ${clause}
-       ORDER BY mi.id ASC LIMIT 1`,
+       ORDER BY source_count DESC, mi.id ASC LIMIT 1`,
     )
     .get(...params);
   if (!row) return null;

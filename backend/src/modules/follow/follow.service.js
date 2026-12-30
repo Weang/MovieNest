@@ -5,7 +5,8 @@ import * as ingestRepo from '../ingest/ingest.repository.js';
 import * as transferRepo from '../transfer/transfer.repository.js';
 import { searchResources, previewShareFiles } from '../resource/resource.service.js';
 import { coversEpisode } from '../resource/resource.parser.js';
-import { parseEpisodeFromFileName } from '../../utils/fileNaming.js';
+import { parseEpisodeFromFileName, isVideoFile } from '../../utils/fileNaming.js';
+import { buildMatchKey } from '../../adapters/normalize.js';
 import { createTransfers, runTransferTask } from '../transfer/transfer.service.js';
 import {
   accountMediaPath,
@@ -17,11 +18,12 @@ import { runLibrarySync } from '../library/sync.service.js';
 import * as libraryService from '../library/library.service.js';
 import * as libraryRepo from '../library/library.repository.js';
 import { findLocalByTmdbId, getCachedTmdbTitle } from '../resource/tmdbSearch.service.js';
-import { runMetadataScan } from '../metadata/metadata.service.js';
+import { runMetadataScan, syncTmdbMetadataForItem } from '../metadata/metadata.service.js';
 import { activeReleaseSimForMediaItem } from '../../utils/releaseSim.js';
 import { restoreReleaseSimForMediaItem } from '../dev/releaseSim.service.js';
 import { taskQueue } from '../task/task.queue.js';
-import { getSetting } from '../settings/settings.service.js';
+import { listAwaitingIngestSupplements } from '../task/task.repository.js';
+import { getSetting, getTmdbSettings } from '../settings/settings.service.js';
 import { readQualityPreference, normalizePreference, preferenceRejectReason, qualityPreferenceBonus } from '../../utils/qualityPreference.js';
 import { buildAirDateIndex, matchEpisodeByAirDate } from '../../utils/airDate.js';
 import { logger } from '../../utils/logger.js';
@@ -29,6 +31,7 @@ import { Errors } from '../../utils/errors.js';
 import { logSearchResult, resourceSearchHint } from '../../utils/searchLog.js';
 import { TEMP_STAGING_PATH } from '../../utils/tempDir.js';
 import { startDownload } from '../download/download.service.js';
+import { triggerIngestWebhook } from '../webhook/webhook.service.js';
 
 const now = () => new Date().toISOString();
 
@@ -312,8 +315,8 @@ export function attachPendingFollowRules() {
 /* ------------------------------- 缺失集分组 ------------------------------- */
 
 /** 按季分组的「已播出且没有媒体文件」的剧集，最新季优先（追更场景）。 */
-export function getMissingGroups(mediaItemId, { includePending = false } = {}) {
-  const { items } = mediaRepo.missingEpisodes({ mediaItemId, pageSize: 500, includePending });
+export function getMissingGroups(mediaItemId, { includePending = false, allowUnregistered = false } = {}) {
+  const { items } = mediaRepo.missingEpisodes({ mediaItemId, pageSize: 500, includePending, allowUnregistered });
   const map = new Map();
   for (const episode of items) {
     const season = Number(episode.seasonNumber) || 0;
@@ -329,8 +332,8 @@ export function getMissingGroups(mediaItemId, { includePending = false } = {}) {
 }
 
 /** 用缺失集的 TMDB air_date 建索引，供日期命名资源兜底匹配 */
-export function getMissingDateIndex(mediaItemId, { includePending = false } = {}) {
-  const { items } = mediaRepo.missingEpisodes({ mediaItemId: Number(mediaItemId), pageSize: 500, includePending });
+export function getMissingDateIndex(mediaItemId, { includePending = false, allowUnregistered = false } = {}) {
+  const { items } = mediaRepo.missingEpisodes({ mediaItemId: Number(mediaItemId), pageSize: 500, includePending, allowUnregistered });
   return buildAirDateIndex(items);
 }
 
@@ -374,39 +377,53 @@ export async function attachShareDateInfo(items, { mediaItem = {}, episodeIndex 
   async function inspectItem(item) {
     const resourceId = typeof item.id === 'number' ? item.id : null;
     const cacheKey = `${resourceId || item.shareUrl}|${item.accessCode || ''}`;
-    let share = cache.get(cacheKey);
-    if (!share) {
+    let cached = cache.get(cacheKey);
+    if (!cached) {
       try {
-        share = await previewShareFiles({
-          resourceId,
-          shareUrl: item.shareUrl,
-          accessCode: item.accessCode || '',
-        });
+        cached = {
+          share: await previewShareFiles({
+            resourceId,
+            shareUrl: item.shareUrl,
+            accessCode: item.accessCode || '',
+          }),
+          previewFailed: false,
+        };
       } catch (error) {
         logger.warn('预览分享内文件失败，跳过该文件匹配', {
           resourceId: resourceId || null,
           error: error.message,
         });
-        share = { files: [] };
+        cached = { share: { files: [] }, previewFailed: true };
       }
-      cache.set(cacheKey, share);
+      cache.set(cacheKey, cached);
     }
-
+    const { share, previewFailed } = cached;
+    const files = share.files || [];
+    const hasVideo = files.some((file) => isVideoFile(file.name || ''));
+    // 预览成功但分享内没有视频文件（如分享者删除视频后残留的占位 zip/txt）一律判失效，
+    // 不因标题解析出集号就放行；预览抛错（网络/限流）时保留原容错，不据此判失效。
+    if (!previewFailed && !hasVideo) {
+      item.shareUnavailable = true;
+      item.shareUnavailableReason = '分享内没有视频文件';
+      return;
+    }
     // 分享列不出文件时标记不可用；但「标题已明确覆盖」的候选（显式集号 或 季范围覆盖的整季包）
     // 覆盖判断不依赖分享文件列表，预览失败可能是网络/限流，不能据此判失效。
     const hasExplicitEpisode = item.episodeStart !== null && item.episodeStart !== undefined;
     const hasSeasonRange = item.seasonStart !== null && item.seasonStart !== undefined &&
       item.seasonEnd !== null && item.seasonEnd !== undefined;
-    if ((!share.files || !share.files.length) && !hasExplicitEpisode && !hasSeasonRange) {
+    if (!files.length && !hasExplicitEpisode && !hasSeasonRange) {
       item.shareUnavailable = true;
+      item.shareUnavailableReason = '分享内无可访问文件';
     }
-    // 标题已明确季范围的整季包：即使预览列不出文件，也视为标题确认覆盖（跳过二次预览校验）
-    if (hasSeasonRange && (!share.files || !share.files.length)) {
+    // 标题已明确季范围的整季包：预览阶段列不出文件时标为标题确认覆盖，仍须经过二次视频校验
+    if (hasSeasonRange && !files.length) {
       item.titleMatchedPack = true;
     }
 
     const matched = new Map();
-    for (const file of share.files || []) {
+    for (const file of files) {
+      if (!isVideoFile(file.name || '')) continue;
       const parsed = parseEpisodeFromFileName(file.name);
       let episode = null;
       if (parsed.episodeNumber) {
@@ -729,65 +746,126 @@ export async function runSupplement(ctx) {
   });
 }
 
-/** 添加入库整理后比对 TMDB 集数发现缺失时自动补缺：媒体库尚未同步出本地条目时的最大尝试次数与重试间隔 */
-const INGEST_AUTO_SUPPLEMENT_MAX_ATTEMPTS = 4;
-const INGEST_AUTO_SUPPLEMENT_RETRY_DELAY_MS = 15000;
+/** 添加入库整理后自动补缺：媒体库尚未同步出本地条目时，等待 library.sync 完成后重排的最大次数 */
+const INGEST_AUTO_SUPPLEMENT_SYNC_WAIT_LIMIT = 3;
+
+/**
+ * 为尚未被媒体库识别的新剧建立「仅 TMDB 元数据、无媒体库来源」的占位条目，
+ * 并补齐 TMDB 季/集，使补缺链路能直接按入库时算出的 targets 计算缺失，无需等待媒体库扫描。
+ * 占位条目不出现在影视库、缺失清单或任何统计中（这些查询都要求 media_item_source）。
+ */
+async function ensureIngestSupplementPlaceholder(ctx, { tmdbId, title, year }) {
+  const existing = findLocalByTmdbId(tmdbId, 'series');
+  if (existing) return existing.mediaItemId;
+  const name = String(title || '').trim() || '未命名';
+  const db = getDb();
+  const mediaItemId = mediaRepo.upsertMediaItem(db, {
+    type: 'series',
+    title: name,
+    year: year ?? null,
+    tmdbId: String(tmdbId),
+    matchKey: buildMatchKey(name, year ?? null),
+  });
+  try {
+    const synced = await syncTmdbMetadataForItem(mediaItemId, ctx);
+    if (!synced?.matched) return null;
+    ctx.log('info', `已按 TMDB 为新剧建立补缺元数据占位（媒体库尚未同步）：${name}`, {
+      mediaItemId, tmdbId: String(tmdbId), seasons: synced.seasons, episodes: synced.episodes,
+    });
+    return mediaItemId;
+  } catch (error) {
+    // 只清理本次未匹配成功的空占位，避免坏占位遮蔽后续同步出的正式条目
+    db.prepare("DELETE FROM media_item WHERE id = ? AND metadata_state != 'matched'").run(mediaItemId);
+    throw error;
+  }
+}
+
+/** library.sync 完成后重排仍在等待媒体库同步的入库自动补缺任务 */
+export async function resumeAwaitingIngestSupplements(ctx) {
+  const waiting = listAwaitingIngestSupplements();
+  if (!waiting.length) return { resumed: 0 };
+  let resumed = 0;
+  for (const item of waiting) {
+    ctx.throwIfCancelled();
+    if (findLocalByTmdbId(item.tmdbId, 'series')) continue;
+    const nextAttempt = Number(item.syncWaitAttempt || 0) + 1;
+    if (nextAttempt > INGEST_AUTO_SUPPLEMENT_SYNC_WAIT_LIMIT) continue;
+    const { deduplicated } = taskQueue.enqueue({
+      type: 'follow.supplement.oneshot',
+      payload: { ...item.payload, mediaItemId: null, syncWaitAttempt: nextAttempt },
+      priority: 5,
+      dedupeKey: `ingest.auto-supplement:${item.tmdbId}:sync-wait:${nextAttempt}`,
+      maxAttempts: 1,
+    });
+    if (!deduplicated) resumed += 1;
+  }
+  if (resumed) ctx.log('info', `媒体库同步后已重排 ${resumed} 条等待中的入库自动补缺`);
+  return { resumed };
+}
 
 /**
  * 添加入库整理后自动发起的第二轮补缺（ingestAuto）：
  * - 本地条目已存在（已有剧集补集/替换）：直接进入统一补缺链路；
- * - 全新剧集：媒体库同步出本地条目并补齐元数据后才能计算缺失，
- *   这里先主动同步所有启用服务器，仍无条目时延迟重排重试，不依赖用户手动打开页面触发同步。
+ * - 全新剧集：媒体库扫描通常滞后，先用入库时按 TMDB 已播集算出的 targets 建 TMDB 占位条目
+ *   立即补缺；无法建占位时同步媒体库，仍未出现则标记等待下次 library.sync 完成后重排。
  */
 async function runIngestAutoSupplement(ctx, payload) {
   const tmdbId = String(payload.tmdbId || '').trim();
   if (!tmdbId) throw Errors.badRequest('任务参数缺少 tmdbId');
+  const targets = Array.isArray(payload.targets) && payload.targets.length ? payload.targets : null;
   ctx.update({ status: 'running', progress: 4, step: '查找本地剧集条目' });
 
   let local = payload.mediaItemId
     ? { mediaItemId: Number(payload.mediaItemId) }
     : findLocalByTmdbId(tmdbId, 'series');
   let synced = false;
+  let placeholderCreated = false;
   if (!local) {
-    const servers = libraryRepo.listServers().filter((server) => Number(server.enabled));
-    if (!servers.length) {
-      const message = '入库后检测到缺失集，但尚未添加可用的媒体服务器，无法计算缺失并自动补缺';
-      ctx.log('warn', message);
-      return { skipped: true, reason: 'no_media_server', message };
-    }
-    ctx.log('info', '本地尚无该剧集条目，先同步媒体库确认刚整理的文件', {
-      servers: servers.map((server) => server.name),
-    });
-    for (const server of servers) {
-      ctx.throwIfCancelled();
+    if (targets && getTmdbSettings().apiKey) {
       try {
-        await runLibrarySync(ctx, { serverId: Number(server.id) });
-        synced = true;
+        const placeholderId = await ensureIngestSupplementPlaceholder(ctx, {
+          tmdbId, title: payload.title, year: payload.year,
+        });
+        if (placeholderId) {
+          local = { mediaItemId: placeholderId };
+          placeholderCreated = true;
+        }
       } catch (error) {
-        ctx.log('warn', `媒体库同步失败：${server.name} —— ${error.message}`);
+        ctx.log('warn', `建立 TMDB 补缺占位失败：${error.message}`);
       }
     }
-    ctx.throwIfCancelled();
-    local = findLocalByTmdbId(tmdbId, 'series');
     if (!local) {
-      const attempt = Number(payload.autoAttempt) || 0;
-      if (attempt + 1 < INGEST_AUTO_SUPPLEMENT_MAX_ATTEMPTS) {
-        const nextAttempt = attempt + 1;
-        taskQueue.enqueue({
-          type: 'follow.supplement.oneshot',
-          payload: { ...payload, mediaItemId: null, autoAttempt: nextAttempt },
-          priority: 5,
-          dedupeKey: `ingest.auto-supplement:${tmdbId}:retry:${nextAttempt}`,
-          maxAttempts: 1,
-          availableAt: new Date(Date.now() + INGEST_AUTO_SUPPLEMENT_RETRY_DELAY_MS).toISOString(),
-        });
-        const message = `媒体库尚未同步到该剧集，${Math.round(INGEST_AUTO_SUPPLEMENT_RETRY_DELAY_MS / 1000)} 秒后自动重试（${nextAttempt + 1}/${INGEST_AUTO_SUPPLEMENT_MAX_ATTEMPTS}）`;
-        ctx.log('info', message);
-        return { skipped: true, reason: 'media_not_ready', message, retryScheduled: true };
+      const servers = libraryRepo.listServers().filter((server) => Number(server.enabled));
+      if (!servers.length) {
+        const message = '入库后检测到缺失集，但尚未添加可用的媒体服务器，无法计算缺失并自动补缺';
+        ctx.log('warn', message);
+        return { skipped: true, reason: 'no_media_server', message };
       }
-      const message = '媒体库多次同步后仍未出现该剧集，已跳过自动补缺；请确认媒体服务器扫描完成后再手动补缺';
-      ctx.log('warn', message);
-      return { skipped: true, reason: 'media_not_ready', message };
+      ctx.log('info', '本地尚无该剧集条目，先同步媒体库确认刚整理的文件', {
+        servers: servers.map((server) => server.name),
+      });
+      for (const server of servers) {
+        ctx.throwIfCancelled();
+        try {
+          await runLibrarySync(ctx, { serverId: Number(server.id) });
+          synced = true;
+        } catch (error) {
+          ctx.log('warn', `媒体库同步失败：${server.name} —— ${error.message}`);
+        }
+      }
+      ctx.throwIfCancelled();
+      local = findLocalByTmdbId(tmdbId, 'series');
+      if (!local) {
+        const attempt = Number(payload.syncWaitAttempt) || 0;
+        if (attempt < INGEST_AUTO_SUPPLEMENT_SYNC_WAIT_LIMIT) {
+          const message = '媒体库尚未同步到该剧集，等待下次媒体库同步完成后自动重试';
+          ctx.log('info', message);
+          return { skipped: true, reason: 'media_not_ready', awaitingLibrarySync: true, message };
+        }
+        const message = '媒体库多次同步后仍未出现该剧集，已跳过自动补缺；请确认媒体服务器扫描完成后再手动补缺';
+        ctx.log('warn', message);
+        return { skipped: true, reason: 'media_not_ready', message };
+      }
     }
   }
   if (!local?.mediaItemId) {
@@ -795,9 +873,9 @@ async function runIngestAutoSupplement(ctx, payload) {
   }
 
   // 本地条目还没有完成 TMDB 匹配（新同步出的条目 / 仅有媒体库分集）：先刷新该剧元数据，
-  // 否则分集 aired 与缺失计算没有依据
+  // 否则分集 aired 与缺失计算没有依据。TMDB 占位条目已在上面补齐，无需重复刷新。
   const beforeMeta = mediaRepo.getMediaItem(local.mediaItemId);
-  if (synced || beforeMeta?.metadata_state !== 'matched' || !mediaRepo.listEpisodes(local.mediaItemId).length) {
+  if (!placeholderCreated && (synced || beforeMeta?.metadata_state !== 'matched' || !mediaRepo.listEpisodes(local.mediaItemId).length)) {
     try {
       ctx.update({ progress: 12, step: '刷新该剧 TMDB 分集' });
       await runMetadataScan(ctx, { ids: [local.mediaItemId], force: false });
@@ -816,7 +894,11 @@ async function runIngestAutoSupplement(ctx, payload) {
     mediaItemId: local.mediaItemId,
     rule: payload.ruleId ? repo.getRule(payload.ruleId) : repo.getRuleByMediaItem(local.mediaItemId),
     kind: payload.kind || 'oneshot',
-    overrides: payload,
+    overrides: {
+      ...payload,
+      allowUnregistered: placeholderCreated,
+      title: payload.title || item?.title || null,
+    },
   });
 }
 
@@ -890,8 +972,13 @@ export async function runUnifiedSupplement(ctx, { mediaItemId, rule = null, kind
   const mediaItem = mediaRepo.getMediaItem(id);
   if (!mediaItem) throw Errors.notFound('影视条目不存在');
   if (mediaItem.type !== 'series') throw Errors.badRequest('电影不支持补缺失集');
-  // 剧集已从媒体库删除：不继续补缺，并移除其追更规则
-  if (!mediaRepo.isMediaItemInLibrary(id)) {
+  // 入库自动补缺允许对「仅 TMDB 元数据、尚未被媒体库同步出的占位条目」执行；
+  // 其余场景（手动补缺/追更）仍严格拦截已从媒体库删除的剧集
+  const allowUnregistered = Boolean(
+    overrides.allowUnregistered && overrides.ingestAuto && overrides.targets?.length
+    && !mediaRepo.isMediaItemInLibrary(id),
+  );
+  if (!allowUnregistered && !mediaRepo.isMediaItemInLibrary(id)) {
     const existingRule = rule || repo.getRuleByMediaItem(id);
     if (existingRule) repo.deleteRule(existingRule.id);
     return {
@@ -919,7 +1006,7 @@ export async function runUnifiedSupplement(ctx, { mediaItemId, rule = null, kind
   const includePending = overrides.includePending !== undefined
     ? Boolean(overrides.includePending)
     : (kind !== 'follow' || Boolean(overrides.force));
-  const allGroups = getMissingGroups(id, { includePending });
+  const allGroups = getMissingGroups(id, { includePending, allowUnregistered });
   const groups = filterGroupsByTargets(allGroups, overrides.targets);
   const beforeMissing = groups.reduce((sum, group) => sum + group.numbers.length, 0);
   ctx.update({ status: 'searching', progress: 4, step: `读取缺失集（${beforeMissing} 集）` });
@@ -976,15 +1063,29 @@ export async function runUnifiedSupplement(ctx, { mediaItemId, rule = null, kind
     }
   }
 
-  const episodeIndex = getMissingDateIndex(id, { includePending });
+  const episodeIndex = getMissingDateIndex(id, { includePending, allowUnregistered });
+  const knownUsedIds = new Set(
+    search.items.filter((item) => repo.resourceAlreadyUsed(id, item.id)).map((item) => Number(item.id)),
+  );
   await attachShareDateInfo(search.items, { mediaItem, episodeIndex, groups });
+  // 预览确认分享内没有视频文件/无可访问文件的资源按剧拉黑，避免下次重复预览或命中
+  for (const item of search.items) {
+    if (item.shareUnavailable && item.id) {
+      repo.markResourceFailure(id, item.id, item.shareUnavailableReason || '分享不可用');
+    }
+  }
+  const newInvalidCount = search.items.filter(
+    (item) => item.shareUnavailable && !knownUsedIds.has(Number(item.id)),
+  ).length;
   ctx.throwIfCancelled();
   const selections = selectCandidates({
     items: search.items, groups, rule: rule || {}, mediaItem, episodeIndex,
     qualityPrefs: normalizePreference(overrides.preference),
   });
   if (!selections.length) {
-    const message = '没有能确认覆盖缺失集的夸克资源';
+    const message = newInvalidCount
+      ? `没有能确认覆盖缺失集的夸克资源（${newInvalidCount} 个候选分享已失效或没有视频文件）`
+      : '没有能确认覆盖缺失集的夸克资源';
     const run = repo.createRun({
       ruleId: rule?.id,
       mediaItemId: id,
@@ -1016,9 +1117,9 @@ export async function runUnifiedSupplement(ctx, { mediaItemId, rule = null, kind
     if (verified.length >= 6) break;
     const item = selection.best.item;
     if (item.shareUnavailable) continue;
-    // 已通过 shareMatchedEpisodes 确认覆盖的，说明预览阶段已成功列出文件，直接采用
-    // 标题已明确季范围的整季包（titleMatchedPack）同理：覆盖由标题确认，不依赖预览
-    if (selection.best.matchedFromShare || item.titleMatchedPack) {
+    // 已通过 shareMatchedEpisodes 确认覆盖的，说明预览阶段已从视频文件名确认覆盖，直接采用；
+    // titleMatchedPack 表示预览未列出文件，必须再由下方二次校验确认分享内确有视频。
+    if (selection.best.matchedFromShare) {
       verified.push(selection);
       continue;
     }
@@ -1028,27 +1129,36 @@ export async function runUnifiedSupplement(ctx, { mediaItemId, rule = null, kind
         shareUrl: item.shareUrl,
         accessCode: item.accessCode || '',
       });
-      if (!(preview.files || []).length) {
-        previewFailures.push(`资源 ${item.id} 分享内没有文件`);
+      if (!(preview.files || []).some((file) => isVideoFile(file.name || ''))) {
+        previewFailures.push({ resourceId: item.id, reason: `资源 ${item.id} 分享内没有视频文件` });
         continue;
       }
     } catch (error) {
       // 区分网络错误与分享失效：网络抖动（DNS/超时）时重试往往能恢复，不能笼统报"分享失效"
       const networkError = /fetch failed|ENOTFOUND|ETIMEDOUT|ECONN|network|timeout/i.test(error.message || '');
-      previewFailures.push(`资源 ${item.id} 预览失败（${networkError ? '网络错误' : '分享失效'}）：${error.message}`);
+      previewFailures.push({
+        resourceId: item.id,
+        networkError,
+        reason: `资源 ${item.id} 预览失败（${networkError ? '网络错误' : '分享失效'}）：${error.message}`,
+      });
       if (networkError) ctx.log('warn', `预览分享时网络异常，可能临时网络问题：${error.message}`);
       continue;
     }
     verified.push(selection);
   }
   ctx.throwIfCancelled();
+  // 校验阶段确认失效/无视频的资源按剧拉黑，避免下次重新预览或重复选中；网络错误可能恢复，不拉黑
+  for (const entry of previewFailures) {
+    if (!entry.networkError && entry.resourceId) repo.markResourceFailure(id, entry.resourceId, entry.reason);
+  }
   if (!verified.length) {
-    const networkIssue = previewFailures.some((line) => line.includes('网络错误'));
+    const networkIssue = previewFailures.some((entry) => entry.networkError);
     const message = networkIssue
       ? '预览资源时网络异常，未能读取分享文件；请检查网络后重试'
-      : '候选资源的分享均已失效，暂无可转存的资源';
-    ctx.log('warn', `没有可用候选：${message}${resourceSearchHint(keyword)}`, { previewFailures: previewFailures.slice(0, 8) });
-    return { skipped: true, reason: networkIssue ? 'network_error' : 'no_candidate', message, searched: search.items.length, previewFailures: previewFailures.slice(0, 8) };
+      : '候选资源的分享均已失效或没有视频文件，暂无可转存的资源';
+    const failureReasons = previewFailures.slice(0, 8).map((entry) => entry.reason);
+    ctx.log('warn', `没有可用候选：${message}${resourceSearchHint(keyword)}`, { previewFailures: failureReasons });
+    return { skipped: true, reason: networkIssue ? 'network_error' : 'no_candidate', message, searched: search.items.length, previewFailures: failureReasons };
   }
   // 按季收集已校验候选队列：识别失败时按轮次换下一个候选重试（最多 MAX_SUPPLEMENT_ROUNDS 轮）。
   // verified 已将每季的 best/alternatives 展平成一个个 selection，这里按季归并去重。
@@ -1111,12 +1221,14 @@ export async function runUnifiedSupplement(ctx, { mediaItemId, rule = null, kind
   }
 
   const MAX_ROUNDS = MAX_SUPPLEMENT_ROUNDS;
+  const attemptedTransfers = [];
   const effectiveTransferIds = [];
   const organizedEpisodeKeys = new Set(); // 本轮实际整理成功并落盘的季集（season:episode）
   const supplementedEpisodeMap = new Map(); // 本次真正补齐的集（去重，任务结果回传给前端展示）
   const transferTaskIds = [];
   let succeeded = 0;
   let totalFailed = 0;
+  let totalOrganized = 0; // 本轮实际整理移动到网盘正式目录的文件数，用于决定是否通知下游刷新
   const localDownloadRunIds = [];
   let localDownloadFiles = 0;
 
@@ -1149,6 +1261,7 @@ export async function runUnifiedSupplement(ctx, { mediaItemId, rule = null, kind
       skipOrganize: isLocalSeries,
     });
     const fresh = transferResult.transfers;
+    attemptedTransfers.push(...fresh);
     const freshIds = fresh.map((item) => item.id);
     // 命中的「已成功转存」记录（completed 且无 error）不是失败：复用它继续确认流程，不重新转存。
     // 失败终态记录已被 retryFailedTransfers 重置进 transfers；这里只剩成功/活跃记录。
@@ -1186,6 +1299,7 @@ export async function runUnifiedSupplement(ctx, { mediaItemId, rule = null, kind
       // 同步执行转存+识别整理（runTransferTask 内部已包含 analyzeAndOrganizeTransfer）
       summary = await runTransferTask(ctx, { transferIds: freshIds, targetPath, onlyEpisodes, localDownload: isLocalSeries });
     }
+    totalOrganized += Number(summary.organized) || 0;
     for (const episode of summary.organizedEpisodes || []) {
       const seasonNumber = Number(episode.seasonNumber);
       const episodeNumber = Number(episode.episodeNumber);
@@ -1267,13 +1381,22 @@ export async function runUnifiedSupplement(ctx, { mediaItemId, rule = null, kind
   };
 
   if (!succeeded) {
+    // 确认无视频/整理失败的链接按剧拉黑，避免下次补缺重复命中同一失效资源；
+    // 网络抖动/限流类临时错误不拉黑。
+    for (const item of attemptedTransfers) {
+      const final = transferRepo.getTransfer(item.id);
+      const error = final?.error || null;
+      if (error && final.resourceId && !/(fetch failed|ENOTFOUND|ETIMEDOUT|ECONN|network|timeout|限流|429|503)/i.test(error)) {
+        repo.markResourceFailure(id, final.resourceId, error);
+      }
+    }
     const message = totalFailed
-      ? `转存 ${totalFailed} 个资源均未能识别影视`
-      : '转存或整理未成功';
+      ? `转存 ${totalFailed} 个资源均未能识别影视，有效候选已耗尽（仍缺 ${beforeMissing} 集）`
+      : `转存或整理未成功，有效候选已耗尽（仍缺 ${beforeMissing} 集）`;
     ctx.log('warn', `${message}${resourceSearchHint(keyword)}`);
     repo.updateRun(run.id, { status: 'failed', error: message, finishedAt: now() });
     markRule(rule?.id, { lastStatus: 'failed', lastError: message, lastRunAt: now(), lastCheckedAt: now() });
-    return { runId: run.id, confirmed: false, reason: 'transfer_failed', message };
+    return { runId: run.id, confirmed: false, reason: 'transfer_failed', exhausted: true, message };
   }
 
   // 本地剧集：新集不走网盘正式目录，已交给 download.run 异步下载到剧集本地文件夹。
@@ -1363,6 +1486,34 @@ export async function runUnifiedSupplement(ctx, { mediaItemId, rule = null, kind
       } catch (error) {
         ctx.log('warn', `媒体库同步失败：${server.name} —— ${error.message}`);
       }
+    }
+  }
+
+  // 确有文件整理移动到网盘正式目录后触发刷新 Webhook（与入库一致，事件仍为 ingest.completed），
+  // 覆盖手动补缺、追更与入库自动补缺；本地剧集已在上方下载分支返回，不通知下游刷新。
+  if (totalOrganized > 0) {
+    const effectiveTargetPath = targetPath
+      || transferRepo.getTransfer(effectiveTransferIds[0])?.targetPath
+      || getSetting('quark.targetPath')
+      || '/MovieNest';
+    try {
+      await triggerIngestWebhook({
+        runId: run.id,
+        tmdbId: mediaItem.tmdb_id,
+        type: 'series',
+        title: mediaItem.title,
+        year: mediaItem.year,
+        movedFiles: totalOrganized,
+        targetPath: effectiveTargetPath,
+        message: `补缺/追更整理 ${totalOrganized} 个文件`,
+        extra: {
+          kind,
+          beforeMissing,
+          pendingEpisodes: marked,
+        },
+      }, { log: (level, text, meta) => ctx.log(level, text, meta) });
+    } catch (webhookError) {
+      ctx.log('warn', `补缺/追更 Webhook 触发异常：${webhookError.message}`);
     }
   }
 

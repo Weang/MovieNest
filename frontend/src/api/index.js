@@ -86,6 +86,7 @@ export const api = {
     files: (id) => http.get(`/resources/${id}/files`),
     favorite: (id, favorited) => http.post(`/resources/${id}/favorite`, { favorited }),
     check: (id) => http.post(`/resources/${id}/check`),
+    resolveShare: (payload) => http.post('/resources/resolve-share', payload),
     test: (payload = {}) => http.post('/resources/test', payload),
   },
 
@@ -166,6 +167,7 @@ export const api = {
     episodes: (params) => http.get('/missing/episodes', { params }),
     scan: (payload = {}) => http.post('/missing/scan', payload),
     detail: (mediaItemId) => http.get(`/missing/media/${mediaItemId}`),
+    setHidden: (mediaItemId, hidden = true) => http.post(`/missing/${mediaItemId}/hidden`, { hidden }),
   },
 
   follow: {

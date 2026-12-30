@@ -91,8 +91,11 @@ export async function sendWebhook({ url, secret = '', headers: customHeaders = '
   }
 }
 
-/** 入库成功后触发通知：失败只记日志，绝不影响入库任务结果 */
-export async function triggerIngestWebhook(result, { log = () => {} } = {}) {
+/**
+ * 入库 / 补缺 / 追更确有文件落盘后触发通知（默认 ingest.completed，兼容下游刷新 STRM 等联动）：
+ * 发送失败只记日志，绝不影响主任务结果。result.extra 可附带来源等扩展字段。
+ */
+export async function triggerIngestWebhook(result, { log = () => {}, event = 'ingest.completed' } = {}) {
   if (getSetting('webhook.enabled') !== true) return { sent: false, reason: 'disabled' };
   const url = String(getSetting('webhook.url') || '').trim();
   if (!url) return { sent: false, reason: 'no-url' };
@@ -102,7 +105,7 @@ export async function triggerIngestWebhook(result, { log = () => {} } = {}) {
     ? null
     : (Number.isFinite(Number(rawTmdbId)) ? Number(rawTmdbId) : rawTmdbId);
   const payload = {
-    event: 'ingest.completed',
+    event,
     source: 'movienest',
     path: result.targetPath ?? '',
     timestamp: new Date().toISOString(),
@@ -119,6 +122,7 @@ export async function triggerIngestWebhook(result, { log = () => {} } = {}) {
       scanTaskIds: result.scanTaskIds || [],
       downloadRunId: result.downloadRunId ?? null,
       downloadTaskId: result.downloadTaskId ?? null,
+      ...(result.extra || {}),
     },
   };
   try {
@@ -128,10 +132,10 @@ export async function triggerIngestWebhook(result, { log = () => {} } = {}) {
       headers: getSetting('webhook.headers') || '',
       payload,
     });
-    log('info', `入库成功 Webhook 已送达（HTTP ${sent.status}）`, { url });
+    log('info', `媒体更新 Webhook 已送达（HTTP ${sent.status}）`, { url });
     return { sent: true, status: sent.status };
   } catch (error) {
-    log('warn', `入库成功 Webhook 发送失败：${error.message}`, { url });
+    log('warn', `媒体更新 Webhook 发送失败：${error.message}`, { url });
     return { sent: false, error: error.message };
   }
 }

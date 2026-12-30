@@ -127,8 +127,33 @@ function resolveTaskTitle(payload) {
   return null;
 }
 
+/**
+ * 派生「添加入库」是否已找到资源，供任务中心列表直接展示：
+ * - true：result.status=completed，搜索/转存/整理链路跑通（找到可用资源）
+ * - false：result.status=skipped|failed（未找到可用资源），或无 result 的历史失败任务报错含「未找到可用资源」
+ * - null：尚未结束或非添加入库任务，前端不显示该状态
+ */
+export function resolveIngestResource(row, result) {
+  if (row.type !== 'ingest.run') return { found: null, reason: null };
+  const data = result && typeof result === 'object' ? result : null;
+  if (data) {
+    if (data.status === 'completed') return { found: true, reason: null };
+    if (data.status === 'skipped' || data.status === 'failed') {
+      return { found: false, reason: String(data.reason || data.error || '') || null };
+    }
+    return { found: null, reason: null };
+  }
+  const error = String(row.error || '');
+  if (row.status === 'failed' && /未找到可用资源|没有可转存/.test(error)) {
+    return { found: false, reason: error };
+  }
+  return { found: null, reason: null };
+}
+
 function hydrate(row) {
   const payload = row.payload ? safeParse(row.payload) : null;
+  const result = row.result ? safeParse(row.result) : null;
+  const resource = resolveIngestResource(row, result);
   return {
     id: row.id,
     type: row.type,
@@ -139,7 +164,9 @@ function hydrate(row) {
     progress: row.progress,
     currentStep: row.current_step,
     payload,
-    result: row.result ? safeParse(row.result) : null,
+    result,
+    resourceFound: resource.found,
+    resourceReason: resource.reason,
     error: row.error,
     attempts: row.attempts,
     maxAttempts: row.max_attempts,
@@ -367,6 +394,37 @@ export function retryTask(id) {
     )
     .run({ id, now: now() });
   return getTask(id);
+}
+
+/**
+ * 列出等待媒体库同步完成后重排的入库自动补缺任务（按 tmdbId 去重，取最新一条）。
+ * 只扫描近 24 小时已完成的 ingestAuto 补缺任务，避免历史任务被反复唤醒。
+ */
+export function listAwaitingIngestSupplements({ windowHours = 24 } = {}) {
+  const db = getDb();
+  const since = new Date(Date.now() - windowHours * 3600000).toISOString();
+  const rows = db
+    .prepare(
+      `SELECT payload, result FROM task
+       WHERE type = 'follow.supplement.oneshot'
+         AND status = 'completed'
+         AND created_at >= @since
+         AND payload LIKE '%"ingestAuto":true%'
+         AND result LIKE '%"awaitingLibrarySync":true%'
+       ORDER BY created_at DESC`,
+    )
+    .all({ since });
+  const seen = new Set();
+  const items = [];
+  for (const row of rows) {
+    const payload = safeParse(row.payload);
+    const result = safeParse(row.result);
+    const tmdbId = String(payload?.tmdbId || '').trim();
+    if (!tmdbId || seen.has(tmdbId) || !result?.awaitingLibrarySync) continue;
+    seen.add(tmdbId);
+    items.push({ tmdbId, payload, syncWaitAttempt: Number(payload.syncWaitAttempt) || 0 });
+  }
+  return items;
 }
 
 export function cleanupTasks({ statuses = ['completed', 'failed', 'cancelled'], beforeIso = null, all = false }) {
