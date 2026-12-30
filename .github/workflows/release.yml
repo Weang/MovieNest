@@ -1,0 +1,119 @@
+name: Build and Release MovieNest Installers
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+jobs:
+  installer:
+    name: ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-15-intel, platform: mac, arch: arm64, label: 'macOS arm64 (dmg)' }
+          - { os: macos-15-intel, platform: mac, arch: x64, label: 'macOS x64 (dmg)' }
+          - { os: windows-latest, platform: win, arch: x64, label: 'Windows x64 (nsis)' }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install backend and frontend dependencies
+        run: |
+          npm ci --prefix backend --omit=dev --no-audit --no-fund
+          npm ci --prefix frontend --no-audit --no-fund
+          npm run build
+
+      - name: Install desktop dependencies
+        working-directory: desktop
+        run: npm ci --no-audit --no-fund
+
+      # GitHub 的 macOS arm64 (M1) runner 经常排队超时，这里在 Intel runner 上交叉构建 arm64 包：
+      # 换成官方 darwin-arm64 Node 与 better-sqlite3 预编译模块，electron-builder 按 --arm64 拉 arm64 Electron。
+      - name: Prepare arm64 Node and native module
+        if: matrix.platform == 'mac' && matrix.arch == 'arm64'
+        shell: bash
+        run: |
+          node_ver=$(node -p "process.versions.node")
+          curl -fsSL "https://nodejs.org/dist/v${node_ver}/node-v${node_ver}-darwin-arm64.tar.gz" -o /tmp/node-arm64.tar.gz
+          tar -xzf /tmp/node-arm64.tar.gz -C /tmp
+          node_bin="/tmp/node-v${node_ver}-darwin-arm64/bin/node"
+          echo "MOVIENEST_NODE_BIN=$node_bin" >> "$GITHUB_ENV"
+          (cd backend/node_modules/better-sqlite3 && npm_config_arch=arm64 ../../node_modules/.bin/prebuild-install --arch=arm64 --force)
+          file "$node_bin"
+          file backend/node_modules/better-sqlite3/build/Release/better_sqlite3.node
+
+      - name: Bundle app and Node runtime
+        shell: bash
+        run: |
+          node -e '
+          const fs = require("node:fs");
+          const cp = (s, d) => fs.cpSync(s, d, { recursive: true });
+          fs.rmSync("desktop/release-bundle", { recursive: true, force: true });
+          fs.mkdirSync("desktop/release-bundle/app/backend", { recursive: true });
+          cp("backend/src", "desktop/release-bundle/app/backend/src");
+          cp("backend/package.json", "desktop/release-bundle/app/backend/package.json");
+          cp("backend/node_modules", "desktop/release-bundle/app/backend/node_modules");
+          fs.rmSync("desktop/release-bundle/app/backend/node_modules/.bin", { recursive: true, force: true });
+          cp("frontend/dist", "desktop/release-bundle/app/frontend/dist");
+          fs.mkdirSync("desktop/release-bundle/node", { recursive: true });
+          cp(process.env.MOVIENEST_NODE_BIN || process.execPath, "desktop/release-bundle/node/" + (process.platform === "win32" ? "node.exe" : "node"));
+          '
+
+      - name: Build unsigned installer
+        working-directory: desktop
+        run: npx electron-builder --${{ matrix.platform }} --${{ matrix.arch }} --publish never
+
+      - name: Verify DMG integrity
+        if: matrix.platform == 'mac'
+        shell: bash
+        run: |
+          for dmg in desktop/dist/*.dmg; do
+            echo "Verifying $dmg"
+            hdiutil verify "$dmg"
+            volume=$(hdiutil attach -readonly -nobrowse "$dmg" | tail -1 | awk -F'\t' '{print $NF}')
+            test -d "$volume/MovieNest.app" || { echo "MovieNest.app missing in $dmg"; exit 1; }
+            codesign --verify --deep --strict "$volume/MovieNest.app"
+            if [ "${{ matrix.arch }}" = "arm64" ]; then
+              file "$volume/MovieNest.app/Contents/MacOS/MovieNest" | grep -q arm64
+              file "$volume/MovieNest.app/Contents/Resources/node/node" | grep -q arm64
+              file "$volume/MovieNest.app/Contents/Resources/app/backend/node_modules/better-sqlite3/build/Release/better_sqlite3.node" | grep -q arm64
+            fi
+            hdiutil detach "$volume"
+          done
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: movienest-${{ matrix.platform }}-${{ matrix.arch }}
+          path: |
+            desktop/dist/*.dmg
+            desktop/dist/*.exe
+          if-no-files-found: error
+
+  release:
+    name: Create GitHub Release
+    needs: installer
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download installers
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: MovieNest ${{ github.ref_name }}
+          generate_release_notes: true
+          files: artifacts/*

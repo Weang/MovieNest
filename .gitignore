@@ -1,0 +1,16 @@
+node_modules/
+dist/
+data/
+logs/
+*.log
+.DS_Store
+.env
+.env.local
+backend/data/
+frontend/dist/
+coverage/
+.tmp/
+.workbuddy/
+.github/*
+!.github/workflows/
+desktop/release-bundle/

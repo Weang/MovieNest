@@ -1,0 +1,20 @@
+{
+  "name": "movienest-backend",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node src/launcher.js",
+    "dev": "node --watch src/launcher.js",
+    "db:migrate": "node src/database/client.js",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "better-sqlite3": "^12.2.0",
+    "express": "^5.1.0",
+    "qrcode": "^1.5.4"
+  }
+}

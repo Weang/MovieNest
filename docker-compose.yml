@@ -1,0 +1,41 @@
+# MovieNest —— NAS 媒体库智能管理系统
+# 用法：
+#   1) docker compose up -d（从源码构建用 docker compose up -d --build）
+#   2) 浏览器访问 http://NAS_IP:18080
+#
+# 数据全部在 ./data 目录：movienest.db / secrets.json / logs / backups
+# 升级镜像时只需 docker compose pull && docker compose up -d，数据不会丢失。
+
+services:
+  movienest:
+    image: ghcr.io/weang/movienest:latest
+    container_name: movienest
+    restart: unless-stopped
+    init: true
+    ports:
+      - "18080:3000"
+    environment:
+      TZ: Asia/Shanghai
+      MOVIENEST_DATA_DIR: /app/data
+      MOVIENEST_LOG_LEVEL: info
+      # 指定固定密钥后，迁移到新机器也能解密已保存的 API Key / Cookie
+      # MOVIENEST_SECRET: "请替换为随机长字符串"
+    volumes:
+      # 持久化目录：数据库、密钥、日志、备份
+      - ./data:/app/data
+      # 本地存储（下载到 NAS）需要夸克账号支持下载，非会员会被拒（code 23018），默认不挂载。
+      # - /vol00/ST12000NM0127/影音库:/media:rw
+      # 不要挂载整个 NAS 根目录，也不要挂载 docker.sock。
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    # 若宿主机是 root 运行的 Docker 且数据目录出现权限问题，可指定与 NAS 用户一致的 UID/GID：
+    # user: "1000:1000"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
