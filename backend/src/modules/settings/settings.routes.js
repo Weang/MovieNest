@@ -37,7 +37,7 @@ router.post('/', (req, res) => {
   ok(res, recompute ? { ...result, recompute } : result);
 });
 
-/** 测试 Webhook：默认发送 ingest.completed 示例事件；可传未保存的 url/secret/headers/event 草稿；失败返回明确错误，不影响已保存配置 */
+/** 测试 Webhook：默认发送 ingest.completed 示例事件；可传未保存的 url/source/secret/headers/event 草稿；失败返回明确错误，不影响已保存配置 */
 router.post('/webhook/test', async (req, res) => {
   const result = await testWebhook(req.body || {});
   ok(res, result);

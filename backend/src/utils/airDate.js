@@ -46,8 +46,9 @@ export function parseAirDateFromName(text, { yearHint = null } = {}) {
     return { iso: `${year}-${monthDay}`, year, month, day, hasYear: true, monthDay };
   }
 
-  // 只有月日；年份用目标剧年份做提示，匹配时仍允许回退到任意年份的同月日
-  const short = source.match(/(?:^|[^0-9a-z])(\d{1,2})[._-](\d{1,2})(?![0-9])/i);
+  // 只有月日；年份用目标剧年份做提示，匹配时仍允许回退到任意年份的同月日。
+  // 排除「01-4K / 02-1080p」这类「集号-分辨率」写法：第二位数字紧跟 k/p 单位不是日。
+  const short = source.match(/(?:^|[^0-9a-z])(\d{1,2})[._-](\d{1,2})(?![0-9]|(?:k|p)\b)/i);
   if (short) {
     const month = Number(short[1]);
     const day = Number(short[2]);

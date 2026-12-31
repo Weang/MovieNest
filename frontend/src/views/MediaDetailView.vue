@@ -40,7 +40,11 @@
             <div class="hero-tags">
               <span class="hero-chip solid">{{ isSeries ? '剧集' : '电影' }}</span>
               <span v-if="inLibrary" class="hero-chip ok">已入库</span>
-              <span v-else-if="ingestPending" class="hero-chip warn">已转存 · 待媒体库刷新</span>
+              <span
+                v-else-if="ingestPending"
+                class="hero-chip"
+                :class="downloadStatus === 'download_failed' ? 'danger' : downloadStatus === 'download_completed' ? 'ok' : 'warn'"
+              >{{ downloadStatusText }}</span>
               <span v-else class="hero-chip warn">未入库</span>
               <span v-if="inLibrary && isSeries && local?.missingEpisodeCount" class="hero-chip danger">
                 缺 {{ local.missingEpisodeCount }} 集
@@ -110,6 +114,22 @@
                   已下载 {{ detail.ingestPending.downloadedFiles || 0 }}/{{ detail.ingestPending.totalFiles || 0 }} 个文件，可在
                   <router-link :to="{ name: 'downloads' }" class="download-shortcut">下载中心</router-link>
                   查看
+                </span>
+                <span
+                  v-else-if="ingestPending && downloadStatus === 'download_failed'"
+                  class="ph-muted"
+                  style="font-size: 14px; align-self: center"
+                >
+                  下载失败{{ detail.ingestPending.downloadError ? `：${detail.ingestPending.downloadError}` : '' }}，可在
+                  <router-link :to="{ name: 'downloads' }" class="download-shortcut">下载中心</router-link>
+                  重试
+                </span>
+                <span
+                  v-else-if="ingestPending && downloadStatus === 'download_completed'"
+                  class="ph-muted"
+                  style="font-size: 14px; align-self: center"
+                >
+                  已下载 {{ detail.ingestPending.downloadedFiles || 0 }}/{{ detail.ingestPending.totalFiles || 0 }} 个文件，等待媒体库同步
                 </span>
               </template>
               <!-- 已入库：播放 / 追更 / 补缺失集 -->
@@ -676,6 +696,14 @@ const local = computed(() => {
 const inLibrary = computed(() => Boolean(local.value) && Number(detail.value?.fileCount || 0) > 0);
 /** 已转存待媒体库刷新：入库任务已整理出文件/下载完成，但媒体库还没同步到；仅标记状态，不阻断操作 */
 const ingestPending = computed(() => Boolean(detail.value?.ingestPending) && !inLibrary.value);
+/** 与媒体库海报一致的下载联动状态 */
+const downloadStatus = computed(() => detail.value?.ingestPending?.downloadStatus || 'ingest_pending');
+const downloadStatusText = computed(() => ({
+  downloading: '下载中',
+  download_failed: '下载失败',
+  download_completed: '已下载待同步',
+  ingest_pending: '已转存 · 待媒体库刷新',
+}[downloadStatus.value] || '已转存 · 待媒体库刷新'));
 /** 已转存待媒体库刷新的集数（不计入缺失，仅单独标记） */
 const pendingEpisodeCount = computed(() => {
   const fromDetail = Number(detail.value?.pendingEpisodeCount || 0);

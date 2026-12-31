@@ -692,6 +692,59 @@ export function deleteFailedFile(id, fid) {
   return decorateRun(repo.getRun(run.id));
 }
 
+/**
+ * 重试单个失败的下载文件项：
+ * 1) 清理上次残留的残缺文件，将该文件重置为 pending 并清空错误；
+ * 2) 整组仍在下载中时直接改执行循环持有的内存状态，当前循环处理完在途文件后自动接手，
+ *    不重复入队，也避免收尾时用旧内存状态覆盖数据库；
+ * 3) 已暂停或终态记录则重置状态并重新入队 download.run；已完成的其它文件保持不变。
+ */
+export function retryFailedFile(id, fid) {
+  const run = repo.getRun(id);
+  if (!run) throw Errors.notFound('下载任务不存在');
+  if (['cancelled', 'completed'].includes(run.status)) {
+    throw Errors.validation('当前下载状态不支持重试');
+  }
+  const key = String(fid);
+  const active = activeRuns.get(run.id);
+  const runningNow = Boolean(active && run.status === 'running');
+  const states = runningNow ? active.fileStates : (Array.isArray(run.fileStates) ? run.fileStates.map((state) => ({ ...state })) : []);
+  const state = states.find((item) => String(item.fid) === key);
+  if (!state) throw Errors.notFound('下载文件不存在');
+  if (state.status !== 'failed') throw Errors.validation('仅失败的下载项支持重试');
+
+  // 清理上次失败残留的 .movienest-part，从头重新下载（downloadTo startAt=0 会覆盖写入）
+  if (state.destPath) {
+    removeLocalQuiet(workPathFor(state.destPath), (file, error) => {
+      logger.warn('清理失败下载项残缺文件失败', { file, error: error.message });
+    });
+  }
+  state.status = 'pending';
+  state.received = 0;
+  state.total = 0;
+  state.error = null;
+
+  const downloaded = states.filter((item) => item.status === 'completed').length;
+  const failed = states.filter((item) => item.status === 'failed');
+  const patch = {
+    downloadedFiles: downloaded,
+    fileStates: states,
+    error: failed.length
+      ? failed.map((item) => `${item.name || item.fid}: ${item.error || '下载失败'}`).slice(0, 5).join('；')
+      : null,
+    finishedAt: null,
+  };
+  if (runningNow) {
+    active.saveStates();
+    repo.updateRun(run.id, patch);
+  } else {
+    repo.updateRun(run.id, { ...patch, status: 'pending' });
+    enqueueResumeTask(repo.getRun(run.id), `重试失败项：${state.name || key}`);
+  }
+  logger.info('已重试失败的下载项', { runId: run.id, fid: key, runningNow });
+  return decorateRun(repo.getRun(run.id));
+}
+
 /** 删除已取消的下载记录（仅 cancelled 可删；取消收尾中的任务暂不允许） */
 export function deleteRun(id) {
   const run = repo.getRun(id);

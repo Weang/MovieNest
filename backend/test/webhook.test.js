@@ -14,6 +14,7 @@ let receiver;
 let receiverUrl;
 let received = [];
 let responseStatus = 200;
+let responseBodyOverride = null;
 const mockServers = [];
 const localRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'movienest-webhook-'));
 
@@ -28,7 +29,7 @@ test.before(async () => {
         body: JSON.parse(Buffer.concat(chunks).toString('utf8')),
       });
       res.writeHead(responseStatus, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: responseStatus < 400 }));
+      res.end(responseBodyOverride ?? JSON.stringify({ ok: responseStatus < 400 }));
     });
   });
   await new Promise((resolve) => receiver.listen(0, '127.0.0.1', resolve));
@@ -42,16 +43,18 @@ test.after(async () => {
   await h.close();
 });
 
-test('设置定义包含 Webhook 四项，默认关闭且敏感项不回显', async () => {
+test('设置定义包含 Webhook 五项，默认关闭且敏感项不回显', async () => {
   const { body } = await h.api('/api/settings');
   assert.equal(body.ok, true);
   const enabled = body.data.find((item) => item.key === 'webhook.enabled');
   const url = body.data.find((item) => item.key === 'webhook.url');
+  const source = body.data.find((item) => item.key === 'webhook.source');
   const secret = body.data.find((item) => item.key === 'webhook.secret');
   const headers = body.data.find((item) => item.key === 'webhook.headers');
   assert.equal(enabled.group, 'webhook');
   assert.equal(enabled.value, false);
   assert.equal(url.value, '');
+  assert.equal(source.value, 'movienest');
   assert.equal(secret.sensitive, true);
   assert.equal(secret.value, '');
   assert.equal(headers.sensitive, true);
@@ -145,6 +148,45 @@ test('入库成功 Webhook：未启用时不发送；启用后发送完整 paylo
   assert.match(failed.error, /HTTP 503/);
   assert.ok(logs.some((entry) => entry.level === 'warn' && entry.text.includes('Webhook 发送失败')));
   responseStatus = 200;
+});
+
+test('事件来源 source 可配置，兼容 LitePan 旧版 PanHub 规则', async () => {
+  received = [];
+  await h.api('/api/settings', {
+    method: 'PUT',
+    body: { values: { 'webhook.source': 'panhub' } },
+  });
+  const { body } = await h.api('/api/settings/webhook/test', { method: 'POST', body: {} });
+  assert.equal(body.ok, true);
+  assert.equal(received[0].body.source, 'panhub');
+
+  await triggerIngestWebhook({ tmdbId: 1, movedFiles: 1 }, { log: () => {} });
+  assert.equal(received[1].body.source, 'panhub');
+
+  const draft = await h.api('/api/settings/webhook/test', {
+    method: 'POST',
+    body: { source: 'custom-source' },
+  });
+  assert.equal(draft.body.ok, true);
+  assert.equal(received[2].body.source, 'custom-source');
+
+  await h.api('/api/settings', {
+    method: 'PUT',
+    body: { values: { 'webhook.source': 'movienest' } },
+  });
+});
+
+test('下游返回 matched=0 时明确告警，避免 HTTP 200 静默失效', async () => {
+  received = [];
+  responseBodyOverride = JSON.stringify({ ok: true, data: { matched: 0, triggered: [] } });
+  const logs = [];
+  const sent = await triggerIngestWebhook({ tmdbId: 1, movedFiles: 1 }, {
+    log: (level, text) => logs.push({ level, text }),
+  });
+  assert.equal(sent.sent, true);
+  assert.equal(sent.matched, 0);
+  assert.ok(logs.some((entry) => entry.level === 'warn' && entry.text.includes('未命中下游联动规则')));
+  responseBodyOverride = null;
 });
 
 test('已保存的签名密钥在未传草稿 secret 的测试请求中继续生效', async () => {

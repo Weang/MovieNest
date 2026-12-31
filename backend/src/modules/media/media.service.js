@@ -12,14 +12,14 @@ import { Errors } from '../../utils/errors.js';
 /**
  * 影视条目的展示状态（媒体库列表统一用此字段区分，不再单独渲染「已入库待同步」区块）：
  * - synced：媒体服务器已同步到文件
- * - downloading：入库时勾选了下载，下载任务进行中
- * - ingest_pending：文件已整理到媒体目录，等待媒体服务器同步
+ * - downloading：入库勾选了下载，下载中/等待中/已暂停
+ * - download_failed：下载失败或部分失败
+ * - download_completed：已下载完成，等待媒体服务器同步
+ * - ingest_pending：仅转存到网盘正式目录，等待媒体服务器同步（未勾选下载）
  */
-function pendingDisplayStatus(tmdbId, type, fileCount) {
+function pendingDisplayStatus(download, fileCount) {
   if (Number(fileCount) > 0) return 'synced';
-  const download = downloadRepo.getLatestByTmdb(tmdbId, type);
-  if (download && ['pending', 'running'].includes(download.status)) return 'downloading';
-  return 'ingest_pending';
+  return downloadRepo.downloadDisplayStatus(download) || 'ingest_pending';
 }
 
 /**
@@ -41,6 +41,8 @@ function webPlayUrl(server, externalItemId, kind = 'movie') {
 }
 
 function mediaDto(row) {
+  const download = Number(row.file_count) > 0 ? null : downloadRepo.getLatestByTmdb(row.tmdb_id, row.type);
+  const downloadStatus = downloadRepo.downloadDisplayStatus(download);
   return {
     id: row.id,
     type: row.type,
@@ -80,7 +82,8 @@ function mediaDto(row) {
     /** 未播出且已有确定排期的集数（aired=0 且 air_date 在未来），连载中判定依据 */
     upcomingEpisodeCount: row.upcoming_episode_count ?? 0,
     completeness: row.completeness ?? null,
-    displayStatus: pendingDisplayStatus(row.tmdb_id, row.type, row.file_count ?? 0),
+    displayStatus: pendingDisplayStatus(download, row.file_count ?? 0),
+    downloadError: downloadStatus === 'download_failed' ? (download?.error || null) : null,
   };
 }
 
@@ -135,7 +138,8 @@ export function listMedia(query = {}) {
       .filter((item) => !syncedKeys.has(`${item.type}:${item.tmdbId}`))
       .map((item) => ({
         ...item,
-        displayStatus: item.ingestPending?.downloading ? 'downloading' : 'ingest_pending',
+        displayStatus: item.ingestPending?.downloadStatus || 'ingest_pending',
+        downloadError: item.ingestPending?.downloadError || null,
       }));
     items.unshift(...pendingDtos);
     result.total += pendingDtos.length;
@@ -162,6 +166,8 @@ export function listPendingMedia(query = {}) {
   }).map((row) => {
     const download = downloadRepo.getLatestByIngestRun(row.id);
     const downloading = Boolean(download && ['pending', 'running'].includes(download.status));
+    const downloadStatus = downloadRepo.downloadDisplayStatus(download);
+    const downloadError = downloadStatus === 'download_failed' ? (download?.error || null) : null;
     return {
       id: `ingest-${row.id}`,
       runId: row.id,
@@ -174,12 +180,16 @@ export function listPendingMedia(query = {}) {
       serverCount: 0,
       genres: [],
       overview: null,
+      displayStatus: downloadStatus || 'ingest_pending',
+      downloadError,
       ingestPending: {
         runId: row.id,
         status: row.status,
         movedFiles: row.movedFiles || 0,
         finishedAt: row.finishedAt || null,
         downloading,
+        downloadStatus,
+        downloadError,
         downloadRunId: download?.id || null,
         downloadedFiles: download?.downloadedFiles || 0,
         totalFiles: download?.totalFiles || 0,

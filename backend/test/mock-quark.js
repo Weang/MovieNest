@@ -19,7 +19,9 @@ export async function createMockQuark({
   shares = null,
   tree = null,
   contentChunks = null, // 可选：{ count, delayMs, size } 让 /file-content 分块慢速输出，用于下载进度/取消测试
+  downloadAuth = 'ok', // 'ok' | 'auth-expired' | 'precondition-failed'，模拟夸克 CDN 下载鉴权状态
 } = {}) {
+  let downloadAuthMode = downloadAuth;
   // 文件表：fid -> node
   const nodes = new Map();
   nodes.set('0', { fid: '0', name: '', isDir: true, parent: null, size: 0, updatedAt: Date.now() });
@@ -309,6 +311,16 @@ export async function createMockQuark({
       const fid = String(url.searchParams.get('fid') || '');
       const node = nodes.get(fid);
       if (!node) return send(res, { message: '文件不存在' }, 404);
+      if (downloadAuthMode === 'auth-expired') {
+        res.writeHead(403, { 'Content-Type': 'application/xml' });
+        res.end('<?xml version="1.0" encoding="UTF-8"?><Error><Code>RequestDeniedByCallback</Code><Message>Callback deny this request reason: require login [auth expired]</Message></Error>');
+        return;
+      }
+      if (downloadAuthMode === 'precondition-failed') {
+        res.writeHead(412, { 'Content-Type': 'text/html' });
+        res.end('<html><head><title>412 Precondition Failed</title></head><body><h1>412 Precondition Failed</h1></body></html>');
+        return;
+      }
       const chunk = Buffer.from(`mock-content:${node.name}`);
       if (contentChunks) {
         const count = Math.max(1, Number(contentChunks.count) || 10);
@@ -352,6 +364,7 @@ export async function createMockQuark({
     /** 列出某个目录的真实节点（供断言） */
     list: (parent = '0') => childrenOf(parent).map((node) => ({ ...node })),
     findByName: (name) => [...nodes.values()].find((node) => node.name === name) || null,
+    setDownloadAuth: (mode) => { downloadAuthMode = mode; },
     requestLog,
     async close() {
       await new Promise((resolve) => server.close(resolve));

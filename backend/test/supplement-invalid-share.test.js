@@ -101,7 +101,12 @@ async function setupEnv(title, shares, fixtures) {
       },
     },
   });
-  await h.api('/api/cloud/accounts/sync', { method: 'POST', body: {} });
+  // 复用同一个夸克账号更新 Cookie，避免多个用例累积账号后转存选中旧凭据
+  const existing = getDb().prepare("SELECT id FROM cloud_account WHERE provider = 'quark' ORDER BY id ASC LIMIT 1").get();
+  await h.api('/api/cloud/accounts/sync', {
+    method: 'POST',
+    body: existing ? { accountId: existing.id, cookie: quark.cookie } : {},
+  });
   return quark;
 }
 
@@ -216,4 +221,51 @@ test('绑定影视的转存整理出 0 个视频时按失败统计，不把空�
   assert.equal(summary.organized || 0, 0);
   const final = transferRepo.getTransfer(transferId);
   assert.match(final.error || '', /临时目录里没有视频文件/);
+});
+
+test('标题写全但分享内只有零散几集的残缺资源，按真实集数让位给完整资源一次补齐', async () => {
+  const title = '真实集数换候选剧';
+  const id = insertSeries(title);
+  const partialId = `partial${seq}`;
+  const completeId = `complete${seq}`;
+  const fixtureTitle = `${title} 更新至10集 4K`;
+  const childrenOf = (numbers) => numbers.map((n) => ({
+    name: `S01E${String(n).padStart(2, '0')}.mp4`,
+    size: 800 * 1024 * 1024,
+  }));
+  const shareOf = (shareId, numbers) => ({
+    shareId,
+    passcode: '',
+    title: fixtureTitle,
+    items: [{ name: fixtureTitle, isDir: true, children: childrenOf(numbers) }],
+  });
+  const fixtureOf = (shareId) => ({
+    title: fixtureTitle,
+    content: '',
+    datetime: '2026-12-11T00:00:00Z',
+    links: [{ type: 'quark', url: `https://pan.quark.cn/s/${shareId}`, password: '' }],
+  });
+  await setupEnv(title, [shareOf(partialId, [2, 7, 8]), shareOf(completeId, [2, 4, 5, 6, 7, 8, 9, 10])], [
+    fixtureOf(partialId),
+    fixtureOf(completeId),
+  ]);
+  const rule = followRepo.createRule({ mediaItemId: id, keyword: title });
+
+  const enqueue = await h.api('/api/follow/supplement-oneshot', {
+    method: 'POST',
+    body: { mediaItemId: id, ruleId: rule.id, targets: [{ seasonNumber: 1, episodeNumbers: [2, 4, 5, 6, 7, 8, 9, 10] }] },
+  });
+  assert.equal(enqueue.status, 202, JSON.stringify(enqueue.body));
+  const task = await h.waitForTask(enqueue.body.data.task.id, { timeout: 40000 });
+  assert.equal(task.status, 'completed', JSON.stringify(task.error));
+  assert.deepEqual(
+    task.result.supplementedEpisodes.map((ep) => ep.episodeNumber),
+    [2, 4, 5, 6, 7, 8, 9, 10],
+    '应一次补齐全部 8 集，而不是只补残缺分享里的 3 集',
+  );
+
+  const runs = await h.api(`/api/follow/runs?mediaItemId=${id}`);
+  const selected = runs.body.data.items[0].selectedResources;
+  assert.equal(selected.length, 1);
+  assert.ok(selected[0].shareUrl.includes(completeId), '应选中分享内真实集齐全的资源');
 });

@@ -46,7 +46,17 @@
                 </el-table-column>
                 <el-table-column label="状态" width="100">
                   <template #default="{ row: file }">
-                    <el-tag :type="fileStatusTag(file.status)" size="small" effect="light">{{ fileStatusText(file.status) }}</el-tag>
+                    <el-tooltip
+                      v-if="file.status === 'failed' && fileErrorText(file)"
+                      placement="top"
+                      :show-after="200"
+                    >
+                      <template #content>
+                        <div class="error-tip">{{ fileErrorText(file) }}</div>
+                      </template>
+                      <el-tag class="status-tag-help" :type="fileStatusTag(file.status)" size="small" effect="light">{{ fileStatusText(file.status) }}</el-tag>
+                    </el-tooltip>
+                    <el-tag v-else :type="fileStatusTag(file.status)" size="small" effect="light">{{ fileStatusText(file.status) }}</el-tag>
                   </template>
                 </el-table-column>
                 <el-table-column label="进度" min-width="180">
@@ -64,32 +74,43 @@
                     <span class="ph-muted">{{ file.total > 0 ? formatBytes(file.total) : '—' }}</span>
                   </template>
                 </el-table-column>
-                <el-table-column label="操作" width="90" align="center">
+                <el-table-column label="操作" width="140" align="center">
                   <template #default="{ row: file }">
-                    <el-button
-                      v-if="canPauseFile(file)"
-                      size="small"
-                      plain
-                      :loading="fileActionKey === `${file.runId}:${file.fid}`"
-                      @click.stop="pauseFile(group, file)"
-                    >暂停</el-button>
-                    <el-button
-                      v-else-if="canResumeFile(file)"
-                      size="small"
-                      type="primary"
-                      plain
-                      :loading="fileActionKey === `${file.runId}:${file.fid}`"
-                      @click.stop="resumeFile(group, file)"
-                    >继续</el-button>
-                    <el-button
-                      v-else-if="canDeleteFile(file)"
-                      size="small"
-                      type="danger"
-                      plain
-                      :loading="fileActionKey === `${file.runId}:${file.fid}`"
-                      @click.stop="deleteFailedFile(group, file)"
-                    >删除</el-button>
-                    <span v-else class="ph-muted">—</span>
+                    <div class="file-actions">
+                      <el-button
+                        v-if="canPauseFile(file)"
+                        size="small"
+                        plain
+                        :loading="fileActionKey === `${file.runId}:${file.fid}`"
+                        @click.stop="pauseFile(group, file)"
+                      >暂停</el-button>
+                      <el-button
+                        v-else-if="canResumeFile(file)"
+                        size="small"
+                        type="primary"
+                        plain
+                        :loading="fileActionKey === `${file.runId}:${file.fid}`"
+                        @click.stop="resumeFile(group, file)"
+                      >继续</el-button>
+                      <template v-else-if="canRetryFile(file)">
+                        <el-button
+                          size="small"
+                          type="primary"
+                          plain
+                          :loading="fileActionKey === `${file.runId}:${file.fid}`"
+                          @click.stop="retryFile(group, file)"
+                        >重试</el-button>
+                        <el-button
+                          v-if="canDeleteFile(file)"
+                          size="small"
+                          type="danger"
+                          plain
+                          :loading="fileActionKey === `${file.runId}:${file.fid}`"
+                          @click.stop="deleteFailedFile(group, file)"
+                        >删除</el-button>
+                      </template>
+                      <span v-else class="ph-muted">—</span>
+                    </div>
                   </template>
                 </el-table-column>
               </el-table>
@@ -107,7 +128,17 @@
         </el-table-column>
         <el-table-column label="状态" width="100">
           <template #default="{ row: group }">
-            <el-tag :type="statusTag(group.status)" size="small" effect="light">{{ statusText(group.status) }}</el-tag>
+            <el-tooltip
+              v-if="groupErrorDetails(group)"
+              placement="top"
+              :show-after="200"
+            >
+              <template #content>
+                <div class="error-tip">{{ groupErrorDetails(group) }}</div>
+              </template>
+              <el-tag class="status-tag-help" :type="statusTag(group.status)" size="small" effect="light">{{ statusText(group.status) }}</el-tag>
+            </el-tooltip>
+            <el-tag v-else :type="statusTag(group.status)" size="small" effect="light">{{ statusText(group.status) }}</el-tag>
           </template>
         </el-table-column>
         <el-table-column label="下载进度" width="90" align="center">
@@ -243,6 +274,32 @@ function fileStatusTag(status) {
   return { pending: 'info', downloading: 'warning', paused: 'info', completed: 'success', failed: 'danger', cancelled: 'info' }[status] || 'info';
 }
 
+function fileErrorText(file) {
+  return String(file?.error || '').trim() || '下载失败（无错误详情）';
+}
+
+/** 分组失败/部分完成时，汇总各批次失败文件的错误详情供 hover 展示 */
+function groupErrorDetails(group) {
+  if (!['failed', 'partial'].includes(group.status)) return '';
+  const lines = [];
+  const seen = new Set();
+  const append = (text) => {
+    const value = String(text || '').trim();
+    if (value && !seen.has(value)) {
+      seen.add(value);
+      lines.push(value);
+    }
+  };
+  for (const run of group.runs || []) {
+    const failedStates = (run.fileStates || []).filter((state) => state.status === 'failed');
+    for (const state of failedStates) {
+      append(`${state.name || state.fid || '未知文件'}：${String(state.error || '').trim() || '下载失败'}`);
+    }
+    if (!failedStates.length && run.error) append(run.error);
+  }
+  return lines.join('\n');
+}
+
 function hasRunning(group) {
   return group.runs.some((run) => run.status === 'running');
 }
@@ -329,6 +386,10 @@ function canResumeFile(file) {
     && (file.runStatus === 'paused' || ['pending', 'running'].includes(file.runStatus));
 }
 
+function canRetryFile(file) {
+  return file.status === 'failed' && !['cancelled', 'completed'].includes(file.runStatus);
+}
+
 function canDeleteFile(file) {
   return file.status === 'failed' && !['pending', 'running'].includes(file.runStatus);
 }
@@ -412,6 +473,22 @@ async function resumeFile(group, file) {
     await refreshSilently();
   } catch (error) {
     ElMessage.error(error.message || '继续文件失败');
+  } finally {
+    fileActionKey.value = '';
+  }
+}
+
+async function retryFile(group, file) {
+  const run = findRun(group, file.runId);
+  if (!run) return;
+  fileActionKey.value = `${file.runId}:${file.fid}`;
+  try {
+    const result = await api.downloads.retryFile(file.runId, file.fid);
+    applyRunUpdate(run, result);
+    ElMessage.success('已重试该失败项');
+    await refreshSilently();
+  } catch (error) {
+    ElMessage.error(error.message || '重试失败');
   } finally {
     fileActionKey.value = '';
   }
@@ -700,5 +777,9 @@ onBeforeUnmount(() => {
 .group-files-title { padding: 4px 24px 6px; font-size: 13px; font-weight: 600; color: var(--ph-text-2); }
 .file-progress-table { margin: 0 24px 8px; width: calc(100vw - 320px); max-width: calc(100% - 48px); }
 .file-name { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-actions { display: inline-flex; align-items: center; justify-content: center; gap: 4px; }
+.file-actions .el-button + .el-button { margin-left: 0; }
+.status-tag-help { cursor: help; }
+.error-tip { max-width: 360px; white-space: pre-wrap; word-break: break-word; line-height: 1.55; font-size: 12.5px; }
 .load-more { display: flex; align-items: center; justify-content: center; gap: 8px; padding: 12px; font-size: 13.5px; }
 </style>

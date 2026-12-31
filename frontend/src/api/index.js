@@ -109,6 +109,7 @@ export const api = {
     resumeRun: (id) => http.post(`/downloads/runs/${id}/resume`, {}),
     pauseFile: (id, fid) => http.post(`/downloads/runs/${id}/files/${encodeURIComponent(fid)}/pause`, {}),
     resumeFile: (id, fid) => http.post(`/downloads/runs/${id}/files/${encodeURIComponent(fid)}/resume`, {}),
+    retryFile: (id, fid) => http.post(`/downloads/runs/${id}/files/${encodeURIComponent(fid)}/retry`, {}),
     deleteFile: (id, fid) => http.delete(`/downloads/runs/${id}/files/${encodeURIComponent(fid)}`),
   },
 

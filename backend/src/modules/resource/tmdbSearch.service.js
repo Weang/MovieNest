@@ -3,6 +3,7 @@ import { requireTmdb } from '../metadata/metadata.service.js';
 import { logger } from '../../utils/logger.js';
 import { Errors } from '../../utils/errors.js';
 import { getFreshTmdbCache, getTmdbCache, setTmdbCache, tmdbCacheKeys } from '../../utils/tmdbCache.js';
+import { downloadDisplayStatus } from '../download/download.repository.js';
 
 /**
  * 「按 TMDB 影视条目搜资源」的查询层。
@@ -139,11 +140,15 @@ function ingestPendingFor(tmdbId, isSeries, local) {
     .prepare('SELECT id, status, downloaded_files, total_files FROM download_run WHERE ingest_run_id = ? ORDER BY id DESC LIMIT 1')
     .get(row.id);
   const downloading = Boolean(download && ['pending', 'running'].includes(download.status));
+  const downloadStatus = downloadDisplayStatus(download);
   return {
     runId: row.id,
     movedFiles: row.moved_files,
     finishedAt: row.finished_at || null,
     downloading,
+    downloadStatus,
+    displayStatus: downloadStatus || 'ingest_pending',
+    downloadError: downloadStatus === 'download_failed' ? (download?.error || null) : null,
     downloadRunId: download?.id || null,
     downloadedFiles: download?.downloaded_files || 0,
     totalFiles: download?.total_files || 0,

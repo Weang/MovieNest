@@ -56,6 +56,22 @@ const DOWNLOAD_PART_SIZE = 10 * 1024 * 1024;
 const DOWNLOAD_CONCURRENCY = 3;
 const DOWNLOAD_PART_RETRIES = 3;
 
+/**
+ * 解释 CDN 直链探测失败：夸克/阿里云盘系下载回调会以 403 XML（auth expired）
+ * 或 Tengine 412 拒绝过期登录态，而 /file/download 与列目录接口仍可能正常返回。
+ * 把这些表现统一翻译成「请更新 Cookie」的明确提示，避免只报裸 HTTP 状态码。
+ */
+function downloadHttpError(status, bodyText = '', label = '夸克网盘') {
+  const text = String(bodyText || '');
+  if (status === 403 && (/auth expired/i.test(text) || /RequestDeniedByCallback/i.test(text))) {
+    return Errors.upstreamAuth(`${label}登录态已失效，下载鉴权被拒绝（require login [auth expired]），请重新获取 Cookie 或扫码登录`);
+  }
+  if (status === 412 && /412 Precondition Failed/i.test(text)) {
+    return Errors.upstreamAuth(`${label}下载鉴权失败（HTTP 412），请重新获取 Cookie 或扫码登录后重试`);
+  }
+  return Errors.upstream(`${label}下载文件失败：HTTP ${status}`);
+}
+
 /** 夸克业务错误码中代表「登录态失效」的集合 */
 const AUTH_CODES = new Set([31001, 31002, 31003, 31004]);
 /** 需要重试的瞬时错误码（风控 / 限频 / 服务繁忙） */
@@ -431,6 +447,53 @@ export class QuarkAdapter extends CloudStorageAdapter {
   }
 
   /**
+   * 探测 CDN 下载鉴权是否仍然有效（账号在线检测用）。
+   * 夸克 /file/download 与列目录接口在登录态过期后仍可能成功，只有 CDN 直链
+   * 会返回 403 auth expired / Tengine 412，因此需取一个真实文件做 Range 0-0 探测。
+   * 网盘内暂无文件时返回 checked:false，不误判账号离线。
+   */
+  async verifyDownloadAuth({ maxDepth = 2 } = {}) {
+    const queue = [{ pdirFid: '0', depth: 0 }];
+    const visited = new Set();
+    let sample = null;
+    while (queue.length && !sample) {
+      const { pdirFid, depth } = queue.shift();
+      if (visited.has(pdirFid)) continue;
+      visited.add(pdirFid);
+      const { items = [] } = await this.listDir({ pdirFid, pageSize: 50 });
+      sample = items.find((item) => !item.isDir && Number(item.size) > 0);
+      if (sample || depth >= maxDepth || visited.size >= 6) continue;
+      for (const item of items) {
+        if (item.isDir && !visited.has(item.fid) && queue.length < 8) {
+          queue.push({ pdirFid: item.fid, depth: depth + 1 });
+        }
+      }
+    }
+    if (!sample) return { checked: false, ok: true, reason: '网盘内暂无可探测文件' };
+
+    const link = (await this.getDownloadUrl({ fids: [sample.fid] }))
+      .find((item) => String(item.fid) === String(sample.fid));
+    if (!link?.downloadUrl) throw Errors.upstream(`${this.familyLabel}未获取到下载鉴权直链`);
+    const ua = this.provider === 'quark' ? DOWNLOAD_UA : this.userAgent;
+    const response = await fetch(link.downloadUrl, {
+      headers: {
+        'User-Agent': ua,
+        Cookie: this.cookie,
+        Referer: this.family.referer || DOWNLOAD_REFERER,
+        Range: 'bytes=0-0',
+      },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!response.ok) {
+      const body = await response.text().catch(() => '');
+      throw downloadHttpError(response.status, body, this.familyLabel);
+    }
+    await response.body?.cancel().catch(() => {});
+    return { checked: true, ok: true, status: response.status, fileName: sample.name };
+  }
+
+  /**
    * 下载单个文件到本地路径。直链需要带上与接口相同的 UA / Cookie。
    *
    * 优先按定长 Range 分块并发下载（夸克 CDN 对整文件单连接流式限速约 0.1MB/s，
@@ -486,7 +549,8 @@ export class QuarkAdapter extends CloudStorageAdapter {
         signal: controller.signal,
       });
       if (!probe.ok || !probe.body) {
-        throw Errors.upstream(`下载文件失败：HTTP ${probe.status}`);
+        const body = await probe.text().catch(() => '');
+        throw downloadHttpError(probe.status, body, this.familyLabel);
       }
 
       if (probe.status !== 206) {
@@ -508,7 +572,8 @@ export class QuarkAdapter extends CloudStorageAdapter {
           signal: controller.signal,
         });
         if (!full.ok || !full.body) {
-          throw Errors.upstream(`下载文件失败：HTTP ${full.status}`);
+          const body = await full.text().catch(() => '');
+          throw downloadHttpError(full.status, body, this.familyLabel);
         }
         return await this.#writeResponseToFile(full, { destPath, onProgress, shouldAbort });
       }
@@ -541,12 +606,14 @@ export class QuarkAdapter extends CloudStorageAdapter {
               signal: controller.signal,
             });
             if (response.status !== 206) {
-              try {
-                await response.body?.cancel();
-              } catch {
-                // 忽略
-              }
-              throw Errors.upstream(`分块下载失败：HTTP ${response.status}`);
+              const body = (response.status === 403 || response.status === 412)
+                ? await response.text().catch(() => '')
+                : '';
+              if (!body) await response.body?.cancel().catch(() => {});
+              const authError = downloadHttpError(response.status, body, this.familyLabel);
+              throw authError.code === 'UPSTREAM_UNAUTHORIZED'
+                ? authError
+                : Errors.upstream(`分块下载失败：HTTP ${response.status}`);
             }
             const buffer = Buffer.from(await response.arrayBuffer());
             if (buffer.length !== expected) {

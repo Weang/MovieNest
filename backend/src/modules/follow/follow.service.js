@@ -421,9 +421,14 @@ export async function attachShareDateInfo(items, { mediaItem = {}, episodeIndex 
       item.titleMatchedPack = true;
     }
 
-    const matched = new Map();
+    // 记录分享内真实视频文件能解析出的全部季集（不限本次缺失集），供选优校验「标题覆盖范围」
+    // 是否真的存在于分享里；避免「更新至20集」但分享内只剩零散几集的残缺资源虚报覆盖。
+    const parsedEpisodes = new Map();
+    let shareVideoCount = 0;
+    let unparsedVideoCount = 0;
     for (const file of files) {
       if (!isVideoFile(file.name || '')) continue;
+      shareVideoCount += 1;
       const parsed = parseEpisodeFromFileName(file.name);
       let episode = null;
       if (parsed.episodeNumber) {
@@ -440,12 +445,22 @@ export async function attachShareDateInfo(items, { mediaItem = {}, episodeIndex 
           episode = { ...dateMatch.episode, airDate: parsed.airDate.iso, name: file.name, by: 'airDate' };
         }
       }
-      if (!episode) continue;
+      if (!episode) {
+        unparsedVideoCount += 1;
+        continue;
+      }
+      const key = `${episode.seasonNumber}:${episode.episodeNumber}`;
+      if (!parsedEpisodes.has(key)) parsedEpisodes.set(key, episode);
+    }
+    const matched = new Map();
+    for (const [key, episode] of parsedEpisodes) {
       const wanted = missingBySeason.get(Number(episode.seasonNumber));
       if (!wanted || !wanted.has(Number(episode.episodeNumber))) continue;
-      const key = `${episode.seasonNumber}:${episode.episodeNumber}`;
-      if (!matched.has(key)) matched.set(key, episode);
+      matched.set(key, episode);
     }
+    item.shareVideoCount = shareVideoCount;
+    item.shareUnparsedVideoCount = unparsedVideoCount;
+    item.shareParsedEpisodes = [...parsedEpisodes.values()];
     if (matched.size) item.shareMatchedEpisodes = [...matched.values()];
   }
 
@@ -552,6 +567,23 @@ export function selectCandidates({ items = [], groups = [], rule = {}, mediaItem
           matchedByDate = true;
           matchedFromShare = true;
         }
+      }
+      // 预览已确认分享内真实视频集号时，标题/日期覆盖范围必须与分享内实际存在的集取交集；
+      // 否则「更新至20集」却只剩 4 个缺失集的资源会靠标题虚报覆盖，挤掉真正完整的资源。
+      // 分享内视频全都无法解析集号时保留标题覆盖，交给二次预览校验与整理阶段裁决。
+      const shareParsed = !item.shareUnavailable && Array.isArray(item.shareParsedEpisodes)
+        ? item.shareParsedEpisodes
+        : null;
+      if (shareParsed?.length && covered.length) {
+        const actual = new Set(
+          shareParsed
+            .filter((episode) => Number(episode.seasonNumber) === Number(group.seasonNumber))
+            .map((episode) => Number(episode.episodeNumber)),
+        );
+        const narrowed = covered.filter((num) => actual.has(Number(num)));
+        if (!narrowed.length) continue;
+        covered = narrowed;
+        matchedFromShare = true;
       }
       if (!covered.length) continue;
 
@@ -1337,19 +1369,31 @@ export async function runUnifiedSupplement(ctx, { mediaItemId, rule = null, kind
     totalFailed += Number(summary.failed) || 0;
     succeeded += (Number(summary.completed) || 0) + reusedIds.length;
 
-    // 按 resourceId 对应回本轮候选：成功（completed 且无 error）的季标记完成，
-    // 识别失败的季保持未完成，下一轮换队列里的下一个候选重试。
-    const markDoneByResourceId = (resourceId) => {
-      const hit = roundSelections.find(({ candidate }) => Number(candidate.item.id) === Number(resourceId));
-      if (hit) hit.entry.done = true;
-    };
-    for (const item of fresh) {
-      const final = transferRepo.getTransfer(item.id);
-      if (final?.status === 'completed' && !final.error) markDoneByResourceId(final.resourceId);
-    }
+    // 按 resourceId 对应回本轮候选：
+    // - 复用此前已成功转存的记录：本轮不再整理，直接视为完成；
+    // - 本轮新转存且整理完成：只有候选承诺的集已全部实际整理落盘才标完成，
+    //   否则（标题虚报覆盖、分享内文件残缺等）保持未完成，下一轮自动换队列里的下一个候选。
     for (const transferId of reusedIds) {
       const final = transferRepo.getTransfer(transferId);
-      if (final?.resourceId) markDoneByResourceId(final.resourceId);
+      const hit = roundSelections.find(({ candidate }) => Number(candidate.item.id) === Number(final?.resourceId));
+      if (hit) hit.entry.done = true;
+    }
+    for (const item of fresh) {
+      const final = transferRepo.getTransfer(item.id);
+      if (final?.status !== 'completed' || final.error) continue;
+      const hit = roundSelections.find(({ candidate }) => Number(candidate.item.id) === Number(final.resourceId));
+      if (!hit) continue;
+      const promised = (hit.candidate.covered || []).map((num) => `${Number(hit.entry.seasonNumber)}:${Number(num)}`);
+      const missingAfter = promised.filter((key) => !organizedEpisodeKeys.has(key));
+      if (missingAfter.length) {
+        ctx.log('warn', `候选 ${hit.candidate.item.id} 仅补齐 ${promised.length - missingAfter.length}/${promised.length} 集，继续尝试下一个候选`, {
+          runId: run.id,
+          resourceId: hit.candidate.item.id,
+          missingAfter,
+        });
+      } else {
+        hit.entry.done = true;
+      }
     }
 
     ctx.log('info', `第 ${round + 1}/${MAX_ROUNDS} 轮识别结果`, {

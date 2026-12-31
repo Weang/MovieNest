@@ -6,8 +6,10 @@
       <span class="poster-badge">{{ item.type === 'movie' ? '电影' : '剧集' }}</span>
       <span v-if="item.serverCount > 1 && !item.displayStatus" class="poster-badge right">{{ item.serverCount }} 台</span>
       <span v-if="tag" class="poster-badge custom-tag">{{ tag }}</span>
-      <!-- 入库/下载状态：下载中 / 已转存待媒体库刷新，直接体现在海报上 -->
+      <!-- 入库/下载状态：下载中 / 下载失败 / 已下载待同步 / 已转存待刷新，直接体现在海报上 -->
       <span v-if="item.displayStatus === 'downloading'" class="poster-badge status downloading">下载中</span>
+      <span v-else-if="item.displayStatus === 'download_failed'" class="poster-badge status failed" :title="item.downloadError || '下载失败，可在下载中心重试'">下载失败</span>
+      <span v-else-if="item.displayStatus === 'download_completed'" class="poster-badge status downloaded">已下载待同步</span>
       <span v-else-if="item.displayStatus === 'ingest_pending'" class="poster-badge status pending">已转存待刷新</span>
       <span v-if="item.type === 'series' && item.pendingEpisodeCount" class="poster-badge pending-count">
         待刷新 {{ item.pendingEpisodeCount }} 集
@@ -147,6 +149,8 @@ const hoverInfo = computed(() => Boolean(props.item.overview) || Boolean(props.i
   background: rgba(88, 96, 112, 0.9);
 }
 .poster-badge.status.downloading { background: rgba(26, 120, 200, 0.92); }
+.poster-badge.status.failed { background: rgba(190, 42, 42, 0.92); }
+.poster-badge.status.downloaded { background: rgba(28, 140, 110, 0.92); }
 .poster-badge.status.pending { background: rgba(150, 110, 20, 0.92); }
 .poster-badge.pending-count {
   left: auto;

@@ -358,3 +358,64 @@ test('自动补集：同日多集不猜，日期资源被跳过', () => {
   const picked = followService.selectCandidates({ items, groups, rule: {}, mediaItem: { id: itemId, year: 2026 }, episodeIndex });
   assert.equal(picked.length, 0);
 });
+
+test('集号-分辨率写法（01-4K / 02-1080p）不误判为播出日期', () => {
+  for (const [name, episode] of [
+    ['01-4K.mkv', 1],
+    ['02-4K.mkv', 2],
+    ['12-4K.mkv', 12],
+    ['13-4K.mkv', 13],
+    ['30-4K.mkv', 30],
+    ['01-1080p.mp4', 1],
+  ]) {
+    const parsed = parseEpisodeFromFileName(name);
+    assert.equal(parsed.episodeNumber, episode, name);
+    assert.equal(parsed.airDate, undefined, `${name} 不应被当成播出日期`);
+  }
+  assert.equal(parseAirDateFromName('心诉 01-4K'), null);
+  assert.deepEqual(parseEpisodeFromFileName('01-04.mkv').airDate?.monthDay, '01-04');
+  assert.deepEqual(parseEpisodeFromFileName('2026-01-01 4K.mkv').airDate?.iso, '2026-01-01');
+  assert.deepEqual(parseEpisodeFromFileName('01-04.1080p.mkv').airDate?.monthDay, '01-04');
+});
+
+test('选优按分享内真实集数收窄标题覆盖，残缺资源不再挤掉完整资源', () => {
+  const itemId = insertSeries('真实集数选优剧', Array.from({ length: 10 }, (_, i) => `2026-01-${String(i + 1).padStart(2, '0')}`));
+  const groups = followService.getMissingGroups(itemId);
+  const episodeIndex = followService.getMissingDateIndex(itemId);
+  const title = '真实集数选优剧 全10集 4K';
+  const parsed = parseResourceTitle(title);
+  const shareEpisodes = (numbers) => numbers.map((n) => ({
+    seasonNumber: 1,
+    episodeNumber: n,
+    airDate: null,
+    name: `S01E${String(n).padStart(2, '0')}.mp4`,
+  }));
+  const items = [
+    {
+      id: 990001,
+      cloudType: 'quark',
+      title,
+      shareUrl: 'https://pan.quark.cn/s/partial',
+      parsed,
+      matchScore: 0.95,
+      shareParsedEpisodes: shareEpisodes([2, 7, 8]),
+      shareMatchedEpisodes: shareEpisodes([2, 7, 8]),
+    },
+    {
+      id: 990002,
+      cloudType: 'quark',
+      title,
+      shareUrl: 'https://pan.quark.cn/s/complete',
+      parsed,
+      matchScore: 0.9,
+      shareParsedEpisodes: shareEpisodes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]),
+      shareMatchedEpisodes: shareEpisodes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]),
+    },
+  ];
+  const picked = followService.selectCandidates({ items, groups, rule: {}, mediaItem: { id: itemId, year: 2026 }, episodeIndex });
+  assert.equal(picked.length, 1);
+  assert.equal(picked[0].best.item.id, 990002, '应选分享内真实集齐全的资源');
+  assert.deepEqual(picked[0].best.covered, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+  assert.equal(picked[0].alternatives[0].item.id, 990001);
+  assert.deepEqual(picked[0].alternatives[0].covered, [2, 7, 8], '残缺资源的覆盖应收敛为分享内真实存在的集');
+});

@@ -540,14 +540,18 @@ export function getIngestPending(tmdbId, type, fileCount = 0) {
   if (!tmdbId || Number(fileCount) > 0) return null;
   const run = repo.getLastOrganizedRun(tmdbId, type);
   if (!run) return null;
-  // 下载中：入库时勾选了下载到本地，异步下载任务还在跑（详情显示「下载完成后可入库」）
+  // 下载状态联动：下载中 / 下载失败 / 已下载待同步（与媒体库 displayStatus 一致）
   const download = downloadRepo.getLatestByIngestRun(run.id);
   const downloading = Boolean(download && ['pending', 'running'].includes(download.status));
+  const downloadStatus = downloadRepo.downloadDisplayStatus(download);
   return {
     runId: run.id,
     movedFiles: run.movedFiles,
     finishedAt: run.finishedAt || null,
     downloading,
+    downloadStatus,
+    displayStatus: downloadStatus || 'ingest_pending',
+    downloadError: downloadStatus === 'download_failed' ? (download?.error || null) : null,
     downloadRunId: download?.id || null,
     downloadedFiles: download?.downloadedFiles || 0,
     totalFiles: download?.totalFiles || 0,

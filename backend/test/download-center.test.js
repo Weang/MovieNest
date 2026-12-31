@@ -430,3 +430,150 @@ test('下载清单按剧集顺序排序：按季→集升序，字幕紧跟同�
     '花絮.mp4',
   ]);
 });
+
+test('重试失败下载项：保留错误详情、清理残缺文件并重新入队完成下载', async () => {
+  const repo = await import('../src/modules/download/download.repository.js');
+  const { quark } = await setupFixtures({ shareId: 'dlcenter-retry' });
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'movienest-dlretry-'));
+  testRoots.push(root);
+  const dir = path.join(root, '重试测试剧 (2023)', 'Season 01');
+  fs.mkdirSync(dir, { recursive: true });
+
+  // 先走一次入库（不下载），让网盘暂存里留下可下载的 fid
+  const createdRun = await h.api('/api/ingest/run', {
+    method: 'POST', body: { tmdbId: '108545', type: 'series' },
+  });
+  assert.equal(createdRun.status, 200, JSON.stringify(createdRun.body));
+  const ingestTask = await h.waitForTask(createdRun.body.data.task.id);
+  assert.equal(ingestTask.status, 'completed', ingestTask.error);
+  const first = quark.findByName('三体 - S01E01.mp4');
+  const second = quark.findByName('三体 - S01E02.mp4');
+  assert.ok(first && second, '网盘暂存中应有转存后的文件');
+
+  const okPath = path.join(dir, '重试测试剧 - S01E01.mp4');
+  const failPath = path.join(dir, '重试测试剧 - S01E02.mp4');
+  const partPath = `${failPath}.movienest-part`;
+  fs.writeFileSync(okPath, 'done');
+  fs.writeFileSync(partPath, 'partial');
+  const run = repo.createRun({
+    tmdbId: '990006', title: '重试测试剧', type: 'series', status: 'partial', localDir: root,
+    totalFiles: 2,
+    plan: [
+      { file: { fid: first.fid }, newName: '重试测试剧 - S01E01.mp4', targetDir: '重试测试剧 (2023)/Season 01' },
+      { file: { fid: second.fid }, newName: '重试测试剧 - S01E02.mp4', targetDir: '重试测试剧 (2023)/Season 01' },
+    ],
+    fileStates: [
+      { fid: first.fid, name: '重试测试剧 - S01E01.mp4', destPath: okPath, status: 'completed', received: 100, total: 100, error: null },
+      { fid: second.fid, name: '重试测试剧 - S01E02.mp4', destPath: failPath, status: 'failed', received: 10, total: 100, error: '模拟下载失败：HTTP 403' },
+    ],
+  });
+  repo.updateRun(run.id, { downloadedFiles: 1, error: '重试测试剧 - S01E02.mp4: 模拟下载失败：HTTP 403', finishedAt: new Date().toISOString() });
+
+  // 失败详情应随接口返回，供前端 hover 展示
+  const before = await h.api(`/api/downloads/runs/${run.id}`);
+  assert.equal(before.body.data.fileStates[1].error, '模拟下载失败：HTTP 403');
+
+  // 非失败项不支持重试
+  const rejectCompleted = await h.api(`/api/downloads/runs/${run.id}/files/${first.fid}/retry`, { method: 'POST' });
+  assert.equal(rejectCompleted.status, 422, JSON.stringify(rejectCompleted.body));
+
+  // 重试失败项：立即重置状态并重新入队
+  const retryRes = await h.api(`/api/downloads/runs/${run.id}/files/${second.fid}/retry`, { method: 'POST' });
+  assert.equal(retryRes.status, 200, JSON.stringify(retryRes.body));
+  const retried = retryRes.body.data;
+  assert.ok(['pending', 'running'].includes(retried.status), `重试后应恢复运行，实际 ${retried.status}`);
+  assert.equal(retried.fileStates[1].status, 'pending');
+  assert.equal(retried.fileStates[1].error, null);
+  assert.equal(retried.fileStates[1].received, 0);
+  assert.equal(retried.fileStates[0].status, 'completed', '已完成的其它文件不应被重置');
+  assert.equal(fs.existsSync(partPath), false, '重试前应清理上次残留的残缺文件');
+
+  // 等待新入队的下载任务完成
+  const task = await h.waitForTask(retried.taskId);
+  assert.equal(task.status, 'completed', task.error);
+  const after = await h.api(`/api/downloads/runs/${run.id}`);
+  assert.equal(after.body.data.status, 'completed', JSON.stringify(after.body.data.fileStates));
+  assert.equal(after.body.data.downloadedFiles, 2);
+  assert.equal(after.body.data.error, null);
+  assert.ok(after.body.data.fileStates.every((state) => state.status === 'completed'));
+
+  // 重复重试已成功项返回 422
+  const rejectAgain = await h.api(`/api/downloads/runs/${run.id}/files/${second.fid}/retry`, { method: 'POST' });
+  assert.equal(rejectAgain.status, 422, JSON.stringify(rejectAgain.body));
+});
+
+test('整组下载中仍可重试单个失败项：改执行循环内存状态，当前任务接手不再重入队', async () => {
+  const repo = await import('../src/modules/download/download.repository.js');
+  const { quark } = await setupFixtures({
+    shareId: 'dlcenter-active-retry',
+    contentChunks: { count: 24, delayMs: 25 },
+  });
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'movienest-dlactive-'));
+  testRoots.push(root);
+  const dir = path.join(root, '运行中重试测试剧', 'Season 01');
+  fs.mkdirSync(dir, { recursive: true });
+
+  const createdRun = await h.api('/api/ingest/run', {
+    method: 'POST', body: { tmdbId: '108545', type: 'series' },
+  });
+  assert.equal(createdRun.status, 200, JSON.stringify(createdRun.body));
+  const ingestTask = await h.waitForTask(createdRun.body.data.task.id);
+  assert.equal(ingestTask.status, 'completed', ingestTask.error);
+  const first = quark.findByName('三体 - S01E01.mp4');
+  const second = quark.findByName('三体 - S01E02.mp4');
+  assert.ok(first && second, '网盘暂存中应有转存后的文件');
+
+  const firstPath = path.join(dir, '运行中重试测试剧 - S01E01.mp4');
+  const secondPath = path.join(dir, '运行中重试测试剧 - S01E02.mp4');
+  fs.writeFileSync(`${firstPath}.movienest-part`, 'partial-1');
+  fs.writeFileSync(`${secondPath}.movienest-part`, 'partial-2');
+  const run = repo.createRun({
+    tmdbId: '990007', title: '运行中重试测试剧', type: 'series', status: 'failed', localDir: root,
+    totalFiles: 2,
+    plan: [
+      { file: { fid: first.fid }, newName: '运行中重试测试剧 - S01E01.mp4', targetDir: '运行中重试测试剧/Season 01' },
+      { file: { fid: second.fid }, newName: '运行中重试测试剧 - S01E02.mp4', targetDir: '运行中重试测试剧/Season 01' },
+    ],
+    fileStates: [
+      { fid: first.fid, name: '运行中重试测试剧 - S01E01.mp4', destPath: firstPath, status: 'failed', received: 10, total: 100, error: 'HTTP 412' },
+      { fid: second.fid, name: '运行中重试测试剧 - S01E02.mp4', destPath: secondPath, status: 'failed', received: 10, total: 100, error: 'HTTP 403' },
+    ],
+  });
+  repo.updateRun(run.id, {
+    downloadedFiles: 0,
+    error: '运行中重试测试剧 - S01E01.mp4: HTTP 412；运行中重试测试剧 - S01E02.mp4: HTTP 403',
+    finishedAt: new Date().toISOString(),
+  });
+
+  // 先重试第一个失败项，让整组进入运行中
+  const retryFirst = await h.api(`/api/downloads/runs/${run.id}/files/${first.fid}/retry`, { method: 'POST' });
+  assert.equal(retryFirst.status, 200, JSON.stringify(retryFirst.body));
+  const taskId = retryFirst.body.data.taskId;
+  const started = Date.now();
+  let sawDownloading = false;
+  while (Date.now() - started < 10000) {
+    const detail = await h.api(`/api/downloads/runs/${run.id}`);
+    if (detail.body.data.status === 'running' && detail.body.data.fileStates[0].status === 'downloading') {
+      sawDownloading = true;
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 30));
+  }
+  assert.equal(sawDownloading, true, '应观察到第一个文件正在下载');
+
+  // 下载中重试第二个失败项：不重新入队，直接由当前循环接手
+  const retrySecond = await h.api(`/api/downloads/runs/${run.id}/files/${second.fid}/retry`, { method: 'POST' });
+  assert.equal(retrySecond.status, 200, JSON.stringify(retrySecond.body));
+  assert.equal(retrySecond.body.data.fileStates[1].status, 'pending');
+  assert.equal(retrySecond.body.data.fileStates[1].error, null);
+  assert.equal(retrySecond.body.data.error, null);
+  assert.equal(fs.existsSync(`${secondPath}.movienest-part`), false);
+  assert.equal(retrySecond.body.data.taskId, taskId, '不应重复入队新任务');
+
+  const task = await h.waitForTask(taskId);
+  assert.equal(task.status, 'completed', task.error);
+  const after = await h.api(`/api/downloads/runs/${run.id}`);
+  assert.equal(after.body.data.status, 'completed', JSON.stringify(after.body.data.fileStates));
+  assert.equal(after.body.data.downloadedFiles, 2);
+  assert.ok(after.body.data.fileStates.every((state) => state.status === 'completed'));
+});

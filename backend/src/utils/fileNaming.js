@@ -81,8 +81,10 @@ export function parseEpisodeFromFileName(name) {
     return { seasonNumber: null, episodeNumber: Number(ep[1]), inferredSeason: true };
   }
 
-  // 年月日 / 月日优先于独立数字，避免 2026-01-01.mp4 被当成 E01
-  const airDate = parseAirDateFromName(stem);
+  // 年月日 / 月日优先于独立数字，避免 2026-01-01.mp4 被当成 E01。
+  // 用已抹掉分辨率标签的 sanitized：01-4K.mkv / 02-1080p.mkv 中的「01-4」不是月-日，
+  // 否则 01-12 集会被误判成播出日期而整段跳过。
+  const airDate = parseAirDateFromName(sanitized);
   if (airDate) {
     return { seasonNumber: null, episodeNumber: null, inferredSeason: false, airDate };
   }

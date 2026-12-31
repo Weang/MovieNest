@@ -94,6 +94,22 @@ export function markCancelled(id) {
     .run(now(), Number(id)).changes > 0;
 }
 
+/**
+ * 媒体库展示用下载状态：由最近一次 download_run.status 派生。
+ * - downloading：等待中/下载中/已暂停（尚未完成）
+ * - download_failed：失败或部分完成
+ * - download_completed：全部下载完成，等待媒体服务器同步
+ * - null：无下载记录或已取消，不参与下载状态联动
+ */
+export function downloadDisplayStatus(download) {
+  if (!download) return null;
+  const status = String(download.status || '');
+  if (['pending', 'running', 'paused'].includes(status)) return 'downloading';
+  if (['failed', 'partial'].includes(status)) return 'download_failed';
+  if (status === 'completed') return 'download_completed';
+  return null;
+}
+
 /** 按入库记录查最近一次下载（媒体库状态展示用；可能 null） */
 export function getLatestByIngestRun(ingestRunId) {
   if (!ingestRunId) return null;

@@ -127,6 +127,72 @@ test('已入库待同步条目并入媒体库主列表，用 displayStatus 区�
 
   // 下载中的条目 ingestPending 也带下载进度
   assert.equal(seriesRow.ingestPending.downloading, true);
+  assert.equal(seriesRow.ingestPending.downloadStatus, 'downloading');
   assert.equal(seriesRow.ingestPending.downloadedFiles, 1);
   assert.equal(seriesRow.ingestPending.totalFiles, 3);
+});
+
+test('下载状态与媒体库联动：下载失败 / 部分失败 / 已下载待同步，不再误显示已转存待刷新', async () => {
+  const failed = await startRun(82020, 'movie', { title: '下载失败电影' });
+  const partial = await startRun(82021, 'movie', { title: '部分失败电影' });
+  const completed = await startRun(82022, 'series', { title: '已下载待同步剧集' });
+  const insertDownload = (run, status, downloadedFiles, error = null) => getDb()
+    .prepare(`INSERT INTO download_run (ingest_run_id, tmdb_id, title, type, status, total_files, downloaded_files, error, created_at)
+              VALUES (?, ?, ?, ?, ?, 2, ?, ?, ?)`)
+    .run(run.id, run.tmdbId, run.title, run.type, status, downloadedFiles, error, new Date().toISOString());
+
+  insertDownload(failed, 'failed', 0, '憨豆特工3 (2018).mkv: 下载文件失败：HTTP 412');
+  insertDownload(partial, 'partial', 1, '部分文件下载失败');
+  insertDownload(completed, 'completed', 2);
+
+  const movieRes = await h.api('/api/media?type=movie&pageSize=100');
+  const failedRow = movieRes.body.data.items.find((item) => item.tmdbId === '82020');
+  const partialRow = movieRes.body.data.items.find((item) => item.tmdbId === '82021');
+  assert.equal(failedRow.displayStatus, 'download_failed');
+  assert.equal(failedRow.downloadError, '憨豆特工3 (2018).mkv: 下载文件失败：HTTP 412');
+  assert.equal(failedRow.ingestPending.downloadStatus, 'download_failed');
+  assert.equal(failedRow.ingestPending.downloadError, '憨豆特工3 (2018).mkv: 下载文件失败：HTTP 412');
+  assert.equal(partialRow.displayStatus, 'download_failed');
+
+  const seriesRes = await h.api('/api/media?type=series&pageSize=100');
+  const completedRow = seriesRes.body.data.items.find((item) => item.tmdbId === '82022');
+  assert.equal(completedRow.displayStatus, 'download_completed');
+  assert.equal(completedRow.ingestPending.downloadStatus, 'download_completed');
+  assert.equal(completedRow.ingestPending.downloading, false);
+
+  // /api/media/pending 与详情页口径一致
+  const pendingRes = await h.api('/api/media/pending');
+  const pendingFailed = pendingRes.body.data.find((item) => item.tmdbId === '82020');
+  assert.equal(pendingFailed.displayStatus, 'download_failed');
+  assert.equal(pendingFailed.ingestPending.downloadStatus, 'download_failed');
+
+  // getIngestPending（详情页口径）也返回 downloadStatus（需 moved_files > 0 才有待刷新条目）
+  getDb().prepare('UPDATE ingest_run SET moved_files = 1 WHERE id = ?').run(failed.id);
+  const { getIngestPending } = await import('../src/modules/ingest/ingest.service.js');
+  const ingestPending = getIngestPending('82020', 'movie', 0);
+  assert.equal(ingestPending?.downloadStatus, 'download_failed');
+  assert.equal(ingestPending?.displayStatus, 'download_failed');
+});
+
+test('媒体库同步出文件后，即使历史下载失败也按已同步展示', async () => {
+  const run = await startRun(82030, 'movie', { title: '已同步但有失败下载' });
+  getDb()
+    .prepare(`INSERT INTO download_run (ingest_run_id, tmdb_id, title, type, status, total_files, downloaded_files, error, created_at)
+              VALUES (?, ?, ?, 'movie', 'failed', 1, 0, 'HTTP 412', ?)`)
+    .run(run.id, '82030', '已同步但有失败下载', new Date().toISOString());
+  const mediaItemId = insertLocal('82030', 'movie', '已同步但有失败下载');
+  const serverId = getDb()
+    .prepare("INSERT INTO library_server (name, type, base_url, api_key) VALUES ('同步展示测试', 'emby', 'http://127.0.0.1:9', 'x')")
+    .run().lastInsertRowid;
+  getDb()
+    .prepare("INSERT INTO media_file (media_item_id, server_id, external_item_id, path, file_type) VALUES (?, ?, 'ext-82030', '/m/已同步.mkv', 'movie')")
+    .run(mediaItemId, serverId);
+  getDb()
+    .prepare("INSERT INTO media_item_source (media_item_id, server_id, external_id, item_type) VALUES (?, ?, 'ext-82030', 'movie')")
+    .run(mediaItemId, serverId);
+
+  const { body } = await h.api('/api/media?type=movie&pageSize=100');
+  const row = body.data.items.find((item) => item.tmdbId === '82030');
+  assert.equal(row.displayStatus, 'synced');
+  assert.equal(row.downloadError, null);
 });

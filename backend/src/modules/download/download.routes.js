@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { cancelDownload, countActiveRuns, deleteFailedFile, deleteRun, getRun, listRunGroups, listRuns, pauseFile, pauseRun, resumeFile, resumeRun } from './download.service.js';
+import { cancelDownload, countActiveRuns, deleteFailedFile, deleteRun, getRun, listRunGroups, listRuns, pauseFile, pauseRun, resumeFile, resumeRun, retryFailedFile } from './download.service.js';
 import { ok } from '../../utils/respond.js';
 import { Errors } from '../../utils/errors.js';
 
@@ -36,13 +36,17 @@ router.post('/runs/:id/resume', (req, res) => {
   ok(res, resumeRun(req.params.id));
 });
 
-/** 暂停 / 继续单个文件 */
+/** 暂停 / 继续 / 重试单个文件 */
 router.post('/runs/:id/files/:fid/pause', (req, res) => {
   ok(res, pauseFile(req.params.id, req.params.fid));
 });
 
 router.post('/runs/:id/files/:fid/resume', (req, res) => {
   ok(res, resumeFile(req.params.id, req.params.fid));
+});
+
+router.post('/runs/:id/files/:fid/retry', (req, res) => {
+  ok(res, retryFailedFile(req.params.id, req.params.fid));
 });
 
 /** 取消整个剧集/电影的下载，并撤销关联入库 */

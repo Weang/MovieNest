@@ -28,6 +28,22 @@ function parseCustomHeaders(raw) {
   return headers;
 }
 
+/** 事件来源标识：下游（如 LitePan 自动联动）可按 source 精确过滤，默认保持旧版 PanHub 兼容值由设置决定 */
+function getWebhookSource() {
+  return String(getSetting('webhook.source') || 'movienest').trim() || 'movienest';
+}
+
+/** 读取下游返回的联动命中数（兼容顶层 matched 与 { ok, data: { matched } } 两种格式） */
+function parseMatchCount(responseBody) {
+  try {
+    const parsed = JSON.parse(responseBody || '{}');
+    const raw = parsed?.matched ?? parsed?.data?.matched;
+    return raw === undefined || raw === null || raw === '' ? null : Number(raw);
+  } catch {
+    return null;
+  }
+}
+
 function normalizeUrl(url) {
   const text = String(url || '').trim();
   if (!text) throw Errors.validation('请先填写 Webhook 地址');
@@ -79,7 +95,7 @@ export async function sendWebhook({ url, secret = '', headers: customHeaders = '
         body: responseBody,
       });
     }
-    return { status: response.status, responseBody, url: target };
+    return { status: response.status, responseBody, url: target, matched: parseMatchCount(responseBody) };
   } catch (error) {
     if (error?.name === 'AbortError') {
       throw Errors.upstream(`Webhook 请求超时（${timeoutMs}ms）`, { kind: 'timeout' });
@@ -104,9 +120,10 @@ export async function triggerIngestWebhook(result, { log = () => {}, event = 'in
   const tmdbId = rawTmdbId === null || rawTmdbId === undefined || rawTmdbId === ''
     ? null
     : (Number.isFinite(Number(rawTmdbId)) ? Number(rawTmdbId) : rawTmdbId);
+  const eventSource = getWebhookSource();
   const payload = {
     event,
-    source: 'movienest',
+    source: eventSource,
     path: result.targetPath ?? '',
     timestamp: new Date().toISOString(),
     data: {
@@ -132,8 +149,11 @@ export async function triggerIngestWebhook(result, { log = () => {}, event = 'in
       headers: getSetting('webhook.headers') || '',
       payload,
     });
-    log('info', `媒体更新 Webhook 已送达（HTTP ${sent.status}）`, { url });
-    return { sent: true, status: sent.status };
+    log('info', `媒体更新 Webhook 已送达（HTTP ${sent.status}）`, { url, event, source: eventSource });
+    if (sent.matched === 0) {
+      log('warn', `媒体更新 Webhook 已送达但未命中下游联动规则（event=${event}, source=${eventSource}），请检查接收端事件名与来源标识`, { url, event, source: eventSource });
+    }
+    return { sent: true, status: sent.status, matched: sent.matched };
   } catch (error) {
     log('warn', `媒体更新 Webhook 发送失败：${error.message}`, { url });
     return { sent: false, error: error.message };
@@ -145,18 +165,21 @@ export async function triggerIngestWebhook(result, { log = () => {}, event = 'in
  * 与真实入库成功通知一致，可直接验证下游自动化（如 LitePan 刷新 STRM）。
  * 允许传未保存的草稿 url/secret/headers，并可指定 event 覆盖事件名。
  */
-export async function testWebhook({ url, secret, headers, event = 'ingest.completed' } = {}) {
+export async function testWebhook({ url, secret, headers, event = 'ingest.completed', source } = {}) {
   const target = normalizeUrl(url === undefined ? getSetting('webhook.url') : url);
   const signingSecret = secret === undefined ? (getSetting('webhook.secret') || '') : (secret || '');
   const customHeaders = headers === undefined ? (getSetting('webhook.headers') || '') : (headers || '');
   const eventName = String(event || 'ingest.completed').trim() || 'ingest.completed';
+  const sourceName = source === undefined
+    ? getWebhookSource()
+    : (String(source || '').trim() || getWebhookSource());
   return sendWebhook({
     url: target,
     secret: signingSecret,
     headers: customHeaders,
     payload: {
       event: eventName,
-      source: 'movienest',
+      source: sourceName,
       path: '',
       timestamp: new Date().toISOString(),
       data: {

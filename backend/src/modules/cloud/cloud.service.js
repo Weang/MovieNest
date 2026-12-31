@@ -81,6 +81,9 @@ export async function syncQuarkAccount({ cookie, accountId = null, name = null, 
   const isNew = !existing && cookie !== undefined && cookie !== null && cookie !== '';
   try {
     const info = await adapter.getAccountInfo({ refresh: true });
+    // 夸克 API 登录态与 CDN 下载鉴权可能不同步失效：必须探测下载直链，
+    // 否则 Cookie 过期后账号仍显示在线，直到下载任务实际失败才发现。
+    const downloadAuth = await adapter.verifyDownloadAuth?.() || null;
     const profile = {
       nickname: info.nickname,
       avatar: info.avatar,
@@ -113,7 +116,7 @@ export async function syncQuarkAccount({ cookie, accountId = null, name = null, 
           profile,
           isDefault: isNew && !repo.getAccountByProvider('quark'),
         });
-    return { account, profile: info };
+    return { account, profile: info, downloadAuth };
   } catch (error) {
     if (existing) {
       repo.updateAccount(existing.id, { status: 'offline', statusMessage: error.message });
@@ -213,7 +216,7 @@ export async function refreshCloudAccount(id) {
   if (!account) throw Errors.notFound('网盘账号不存在');
   if (account.provider === 'quark') {
     const result = await syncQuarkAccount({ accountId: id });
-    return { account: result.account, verified: true };
+    return { account: result.account, verified: true, downloadAuth: result.downloadAuth };
   }
   const meta = getCloudProviderMeta(account.provider);
   throw Errors.unsupported(`${meta?.label || account.provider} 的接口尚未接入，无法检测账号`);
@@ -582,6 +585,7 @@ export async function connectWithCookie({ cookie, pdirFid = '0' } = {}) {
   if (!value) throw Errors.validation('请先填写 Cookie');
   const adapter = quarkAdapter(value);
   const info = await adapter.getAccountInfo({ refresh: true });
+  const downloadAuth = await adapter.verifyDownloadAuth?.() || null;
   const dir = await browseDir({ pdirFid, pageSize: 200, cookieOverride: value });
   return {
     account: {
@@ -590,6 +594,7 @@ export async function connectWithCookie({ cookie, pdirFid = '0' } = {}) {
       quotaTotal: info.quotaTotal || null,
       quotaUsed: info.quotaUsed || null,
     },
+    downloadAuth,
     ...dir,
   };
 }
@@ -652,17 +657,19 @@ export async function ensureDirPath(segments = [], adapter = null) {
 /** 测试未保存的 Cookie，供设置页使用 */
 export async function testCookie(cookie) {
   const value = String(cookie || '').trim();
-  if (!value) {
-    // 没传就用已保存的
-    const saved = getSetting('quark.cookie') || '';
-    if (!saved) throw Errors.validation('请填写夸克网盘 Cookie');
-    const info = await quarkAdapter(saved).getAccountInfo({ refresh: true });
-    return { ok: true, nickname: info.nickname, memberType: info.memberType, quotaTotal: info.quotaTotal, quotaUsed: info.quotaUsed };
-  }
-  const adapter = quarkAdapter(value);
+  const adapter = value ? quarkAdapter(value) : quarkAdapter(getSetting('quark.cookie') || '');
+  if (!adapter.configured) throw Errors.validation('请填写夸克网盘 Cookie');
   try {
     const info = await adapter.getAccountInfo({ refresh: true });
-    return { ok: true, nickname: info.nickname, memberType: info.memberType, quotaTotal: info.quotaTotal, quotaUsed: info.quotaUsed };
+    const downloadAuth = await adapter.verifyDownloadAuth?.() || null;
+    return {
+      ok: true,
+      nickname: info.nickname,
+      memberType: info.memberType,
+      quotaTotal: info.quotaTotal,
+      quotaUsed: info.quotaUsed,
+      downloadAuth,
+    };
   } catch (error) {
     logger.info('夸克 Cookie 测试失败', { message: error.message });
     throw error;

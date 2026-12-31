@@ -309,18 +309,29 @@ async function testWebhook() {
     // 草稿值优先；secret / headers 留空时不传，让后端沿用已保存配置（敏感字段不回显）
     const payload = {};
     if (draft['webhook.url']) payload.url = draft['webhook.url'];
+    if (draft['webhook.source']) payload.source = draft['webhook.source'];
     if (draft['webhook.secret']) payload.secret = draft['webhook.secret'];
     if (draft['webhook.headers']) payload.headers = draft['webhook.headers'];
     const result = await api.settings.testWebhook(payload);
     let detail = `HTTP ${result.status}`;
+    let matched = typeof result.matched === 'number' ? result.matched : null;
+    let triggered = [];
     try {
       const resp = JSON.parse(result.responseBody || '{}');
-      if (typeof resp.matched === 'number') {
-        const names = Array.isArray(resp.triggered) ? resp.triggered.map((item) => item.name).filter(Boolean) : [];
-        detail += `，命中 ${resp.matched} 条联动${names.length ? `（${names.join('、')}）` : '，请检查接收端事件名'}`;
-      }
+      const matchInfo = resp.data && typeof resp.data === 'object' ? resp.data : resp;
+      if (matched === null && typeof matchInfo.matched === 'number') matched = matchInfo.matched;
+      if (Array.isArray(matchInfo.triggered)) triggered = matchInfo.triggered;
     } catch {
       // 响应体不是 JSON 或已截断时只展示 HTTP 状态
+    }
+    if (matched !== null) {
+      const names = triggered.map((item) => item.name).filter(Boolean);
+      detail += `，命中 ${matched} 条联动${names.length ? `（${names.join('、')}）` : ''}`;
+      if (matched === 0) {
+        detail += '：请检查接收端事件名与来源标识（source）是否一致';
+        ElMessage.warning(`测试事件已送达，但未触发联动（${detail}）`);
+        return;
+      }
     }
     ElMessage.success(`测试成功：已发送入库示例事件（${detail}）`);
   } catch (error) {
